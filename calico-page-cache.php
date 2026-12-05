@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Calico Page Cache
  * Description: Site-wide HTML caching for eligible public content, with exclusions by page name.
- * Version: 0.4.1
+ * Version: 0.5.0
  * Plugin URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Update URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Requires at least: 6.5
@@ -47,7 +47,7 @@ add_action( 'add_option_' . SETTINGS, __NAMESPACE__ . '\\initialize_settings', 1
 add_action( 'update_option_' . SETTINGS, __NAMESPACE__ . '\\settings_changed', 10, 2 );
 add_action( 'update_option_timezone_string', __NAMESPACE__ . '\\refresh_calendar_schedule', 10, 0 );
 add_action( 'update_option_gmt_offset', __NAMESPACE__ . '\\refresh_calendar_schedule', 10, 0 );
-register_activation_hook( __FILE__, __NAMESPACE__ . '\\initialize_settings' );
+register_activation_hook( __FILE__, __NAMESPACE__ . '\\activate_plugin_settings' );
 register_deactivation_hook( __FILE__, __NAMESPACE__ . '\\deactivate_plugin' );
 register_uninstall_hook( __FILE__, __NAMESPACE__ . '\\uninstall' );
 
@@ -81,6 +81,21 @@ function cache_key( $page_id, $device ) {
 
 function clear_cache() {
 	update_option( GENERATION, wp_generate_uuid4(), true );
+}
+
+function activate_plugin_settings() {
+	// Older installs may have been activated without ever saving the settings.
+	if ( null === get_option( SETTINGS, null ) && ! get_option( GENERATION ) ) {
+		$defaults = settings();
+		$defaults['enabled'] = true;
+		$defaults['global'] = array( 'amount' => 7, 'unit' => 'days' );
+		$defaults['precache'] = array( 'mode' => 'days', 'amount' => 1 ) + DEFAULT_PRECACHE;
+		if ( add_option( SETTINGS, $defaults, '', true ) ) {
+			// The add_option hook initializes the generation and schedules pre-caching.
+			return;
+		}
+	}
+	initialize_settings();
 }
 
 function initialize_settings() {
@@ -422,17 +437,21 @@ function sanitize_content_id( $value ) {
 	return $id && 'publish' === get_post_status( $id ) && is_cacheable_post_type( get_post_type( $id ) ) ? $id : false;
 }
 
+function cache_icon( $color = 'black' ) {
+	$fill = esc_attr( $color );
+	return '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+		. '<path fill="' . $fill . '" fill-rule="evenodd" d="M2 3l4.3 3.4c1.5-.4 2.9-.4 4.4 0L15 3v9c0 4.4-2.7 7.5-6.5 7.5S2 16.4 2 12V3zm4.1 9.1a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2zm5 0a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2zM7 16l1.6 1.5 1.6-1.5H7z"/>'
+		. '<path fill="' . $fill . '" d="M20 4l-5 10h3l-1 7 6-10h-3l1-7z"/></svg>';
+}
+
 function add_settings_page() {
-	$icon = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24">'
-		. '<path fill="black" fill-rule="evenodd" d="M2 3l4.3 3.4c1.5-.4 2.9-.4 4.4 0L15 3v9c0 4.4-2.7 7.5-6.5 7.5S2 16.4 2 12V3zm4.1 9.1a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2zm5 0a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2zM7 16l1.6 1.5 1.6-1.5H7z"/>'
-		. '<path fill="black" d="M20 4l-5 10h3l-1 7 6-10h-3l1-7z"/></svg>';
 	add_menu_page(
 		'Calico Page Cache',
 		'Calico Page Cache',
 		'manage_options',
 		'calico-page-cache',
 		__NAMESPACE__ . '\\render_settings',
-		'data:image/svg+xml;base64,' . base64_encode( $icon )
+		'data:image/svg+xml;base64,' . base64_encode( cache_icon() )
 	);
 }
 
@@ -469,8 +488,7 @@ function add_toolbar_item( $toolbar ) {
 
 	$label = 'Clear Calico Cache';
 	$status = '';
-	$symbol = '↻';
-	$color = 'inherit';
+	$light = '';
 	if ( ! is_admin() ) {
 		$config = settings();
 		$page_id = get_queried_object_id();
@@ -482,11 +500,11 @@ function add_toolbar_item( $toolbar ) {
 		);
 		$status = $cached ? 'Cached for signed-out visitors' : 'Not cached for signed-out visitors';
 		$color = $cached ? '#4ade80' : '#ff7373';
-		$symbol = '●';
+		$light = '<span class="calico-cache-light" style="background-color:' . $color . '"></span>';
 	}
 
 	$description = $label . ( $status ? ' · ' . $status : '' );
-	$title = '<span class="calico-cache-light" aria-hidden="true" style="color:' . $color . '">' . $symbol . '</span>'
+	$title = '<span class="calico-cache-mark" aria-hidden="true">' . cache_icon( 'currentColor' ) . $light . '</span>'
 		. '<span class="calico-cache-label">' . esc_html( $label ) . '</span>';
 	if ( $status ) {
 		$title .= '<span class="screen-reader-text"> · ' . esc_html( $status ) . '</span>';
@@ -505,11 +523,12 @@ function toolbar_styles() {
 	}
 	wp_add_inline_style(
 		'admin-bar',
-		'#wpadminbar .calico-cache-light { margin-inline-end: 5px; }
+		'#wpadminbar .calico-cache-mark { display: inline-flex; position: relative; width: 24px; vertical-align: middle; margin-inline-end: 5px; }
+		#wpadminbar .calico-cache-light { position: absolute; bottom: 0; inset-inline-end: 0; width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 0 1px #1d2327; }
 		@media screen and (max-width: 782px) {
 			#wpadminbar li#wp-admin-bar-calico-page-cache-clear { display: block; }
 			#wpadminbar #wp-admin-bar-calico-page-cache-clear > a { min-width: 34px; text-align: center; }
-			#wpadminbar .calico-cache-light { margin-inline-end: 0; }
+			#wpadminbar .calico-cache-mark { margin-inline-end: 0; }
 			#wpadminbar .calico-cache-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 		}'
 	);
@@ -609,6 +628,7 @@ function render_settings() {
 			<div class="notice notice-warning"><p>A WordPress page-cache drop-in is active. Calico is bypassing requests.</p></div>
 		<?php endif; ?>
 		<?php precache_admin_notice(); ?>
+		<?php render_cache_stats(); ?>
 		<form action="options.php" method="post">
 			<?php settings_fields( SETTINGS ); ?>
 			<table class="form-table" role="presentation">

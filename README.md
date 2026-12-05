@@ -6,13 +6,15 @@ Calico Page Cache saves the finished HTML of eligible public WordPress pages. It
 
 1. Download [calico-page-cache.zip](https://github.com/CalicoDesignCo/calico-page-cache/releases/latest/download/calico-page-cache.zip).
 2. In WordPress, open **Plugins → Add New Plugin → Upload Plugin**. Upload the ZIP and activate it.
-3. Open **Calico Page Cache** in the WordPress sidebar. Review your exclusions and enable site-wide caching.
+3. Open **Calico Page Cache** in the WordPress sidebar and review your exclusions. Fresh installs enable site-wide caching for seven days, form-page caching, warming after edits, and a daily pre-cache. Upgrades keep saved settings.
 
 Requires WordPress 6.5 or later, PHP 7.4 or later, and a single-site WordPress installation. Scheduling and pre-caching use WordPress Cron and same-site HTTP requests.
 
 ## Verify and update
 
 On a public permalink, check the `X-Calico-Page-Cache` response header for `HIT`, `MISS`, or a bypass reason. Signed-in administrators can also check the toolbar light or select **Clear Calico Cache**.
+
+**Cache stats** at the top of the settings page summarizes newly cached, already cached, skipped and unsuccessful desktop and mobile copies from the last completed whole-site pre-cache.
 
 Version 0.4.1 is the first GitHub-enabled build. Upload it once over an earlier installation. Future stable releases appear in **Dashboard → Updates**. Use **Check again** to refresh the update list.
 
@@ -24,6 +26,7 @@ Clear the cache, disable site-wide caching, or deactivate Calico if a page needs
 
 ## Changelog
 
+- **0.5.0** — New-install presets, summary stats for the last pre-cache, and the cat-and-lightning icon in the toolbar.
 - **0.4.1** — First public release with native WordPress updates from GitHub.
 - **0.4.0** — Added warming after edits and a dedicated WordPress sidebar menu.
 - **0.3.0** — Added scheduled and manual pre-caching, form controls, and fixed an authorization bypass.

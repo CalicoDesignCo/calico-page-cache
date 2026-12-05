@@ -353,7 +353,6 @@ function render_precache_settings( $config ) {
 
 function render_precache_controls( $config ) {
 	$next = wp_next_scheduled( PRECACHE_EVENT );
-	$report = get_option( PRECACHE_REPORT );
 	$running = wp_next_scheduled( PRECACHE_BATCH ) || get_option( PRECACHE_JOB );
 	$date_format = get_option( 'date_format' ) . ' ' . get_option( 'time_format' );
 	?>
@@ -370,15 +369,31 @@ function render_precache_controls( $config ) {
 	<?php elseif ( precache_available( $config ) && 'off' !== $config['precache']['mode'] ) : ?>
 		<p>No next run is scheduled. Check WordPress Cron and save the schedule again.</p>
 	<?php endif; ?>
-	<?php if ( $report ) : ?>
-		<p><?php echo esc_html( sprintf(
-			'Last completed %1$s. %2$d copies filled, %3$d already cached, %4$d skipped, %5$d unsuccessful.',
-			wp_date( $date_format, $report['finished'] ),
-			$report['warmed'],
-			$report['hits'],
-			$report['skips'],
-			$report['errors']
-		) ); ?></p>
-	<?php endif; ?>
+	<?php
+}
+
+function render_cache_stats() {
+	$report = get_option( PRECACHE_REPORT );
+	?>
+	<section class="card" style="max-width: none" aria-labelledby="calico-cache-stats-title">
+		<h2 class="title" id="calico-cache-stats-title">Cache stats</h2>
+		<?php if ( empty( $report['finished'] ) ) : ?>
+			<p>Counts will appear here after the first whole-site pre-cache completes.</p>
+		<?php else : ?>
+			<p class="description">Desktop and mobile results from the last whole-site run on <?php
+				echo esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $report['finished'] ) );
+			?>.</p>
+			<dl style="display: flex; flex-wrap: wrap; gap: 12px 32px">
+				<?php foreach ( array( 'warmed' => 'Newly cached', 'hits' => 'Already cached', 'skips' => 'Skipped', 'errors' => 'Unsuccessful' ) as $key => $label ) : ?>
+					<div>
+						<dt><?php echo esc_html( $label ); ?></dt>
+						<dd style="margin: 2px 0 0; font-size: 22px; font-weight: 600"><?php
+							echo esc_html( number_format_i18n( $report[ $key ] ) );
+						?></dd>
+					</div>
+				<?php endforeach; ?>
+			</dl>
+		<?php endif; ?>
+	</section>
 	<?php
 }

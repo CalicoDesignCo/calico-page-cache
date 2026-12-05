@@ -1,7 +1,7 @@
 === Calico Page Cache ===
 Requires at least: 6.5
 Requires PHP: 7.4
-Stable tag: 0.4.1
+Stable tag: 0.5.0
 License: GPL-2.0-or-later
 
 Site-wide HTML caching for eligible public content on single-site WordPress installations.
@@ -10,8 +10,8 @@ Site-wide HTML caching for eligible public content on single-site WordPress inst
 
 1. On staging, upload the ZIP via Plugins > Add New Plugin > Upload Plugin, then activate it.
 2. Open Calico Page Cache in the WordPress admin sidebar. Under Excluded pages, pick pages by name that should always render fresh for visitors.
-3. Choose a global duration in minutes, hours or days. The default is one minute. Use Per-page duration overrides to set a different duration for individual pages by name.
-4. Enable site-wide caching and save. Upgrades from 0.1 keep duration overrides and leave the site-wide switch off until enabled.
+3. Review the global duration in minutes, hours or days. New installs use seven days. Use Per-page duration overrides to set a different duration for individual pages by name.
+4. Review the site-wide switch and save any changes. New installs start with caching, form-page caching, and warming after edits enabled. Upgrades preserve saved settings. Upgrades from 0.1 keep duration overrides and leave the site-wide switch off until enabled.
 5. Visit a public permalink in a private browsing window. In the Network tab, select the main document and look for the X-Calico-Page-Cache response header. Expect MISS followed by HIT on a second network request before expiration. BYPASS includes a reason.
 6. When signed in as an administrator, use Clear Calico Cache in the toolbar to invalidate the entire Calico cache. On public URLs the light is green when a copy for signed-out visitors is cached for your device and red otherwise. Reload the page to refresh the indicator.
 
@@ -27,9 +27,9 @@ Use one HTML caching layer for the test. Calico detects an active WordPress adva
 
 == Pre-caching ==
 
-Open Calico Page Cache and choose a repeating interval in minutes, hours or days, a weekly weekday and time, or a monthly day (1–30) and time. Calendar schedules use the WordPress site timezone. Months without the selected day are skipped.
+Open Calico Page Cache and choose a repeating interval in minutes, hours or days, a weekly weekday and time, or a monthly day (1–30) and time. New installs schedule a pre-cache every day. Calendar schedules use the WordPress site timezone. Months without the selected day are skipped.
 
-Save the settings to schedule the next run, or click Pre-cache Now to queue a background run immediately. Both need site-wide caching enabled. Pre-caching makes same-site requests in batches for desktop and mobile and follows the existing exclusions and bypass rules. Fresh entries are reused and keep their original expiration. The settings screen shows the next scheduled run and a count of copies filled, already cached, skipped or unsuccessful in the last completed run.
+Save the settings to schedule the next run, or click Pre-cache Now to queue a background run immediately. Both need site-wide caching enabled. Pre-caching makes same-site requests in batches for desktop and mobile and follows the existing exclusions and bypass rules. Fresh entries are reused and keep their original expiration. Cache stats at the top of the settings page show how many copies the last completed whole-site run filled, reused, skipped or could not confirm.
 
 WordPress Cron can run late if the site has little traffic. Pre-caching also needs the host to allow WordPress to connect to the public site over HTTP or HTTPS.
 
@@ -42,6 +42,10 @@ Install version 0.4.1 once from the GitHub release ZIP. After that, use Dashboar
 If a page needs to render fresh, use Clear Calico Cache in the admin toolbar or turn off site-wide caching in the plugin settings. Deactivating Calico stops caching and its pre-cache jobs.
 
 == Changelog ==
+
+= 0.5.0 =
+* New-install defaults enable site-wide caching for seven days, form-page caching, warming after edits, and a daily pre-cache.
+* Added a pre-cache statistics summary and reused the sidebar icon in the admin toolbar.
 
 = 0.4.1 =
 * Initial public GitHub release with native WordPress update support.
