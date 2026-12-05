@@ -1,7 +1,7 @@
 === Calico Page Cache ===
 Requires at least: 6.5
 Requires PHP: 7.4
-Stable tag: 0.5.0
+Stable tag: 0.5.1
 License: GPL-2.0-or-later
 
 Site-wide HTML caching for eligible public content on single-site WordPress installations.
@@ -39,9 +39,12 @@ Warm the edited page after saving is on by default. Calico queues the published 
 
 Install version 0.4.1 once from the GitHub release ZIP. After that, use Dashboard > Updates > Check again for new stable releases. The updater reads public GitHub release metadata without needing a GitHub account.
 
-If a page needs to render fresh, use Clear Calico Cache in the admin toolbar or turn off site-wide caching in the plugin settings. Deactivating Calico stops caching and its pre-cache jobs.
+If a page needs to render fresh, use Clear Calico Cache in the admin toolbar or turn off site-wide caching in the plugin settings. Clear Calico Cache discards old copies immediately and uses WordPress Cron to remove invalidated Calico HTML stored in the database in small batches. Copies stored in a persistent object cache expire through that cache. Deactivating Calico stops its background jobs.
 
 == Changelog ==
+
+= 0.5.1 =
+* Clear Calico Cache now queues removal of invalidated Calico database copies while preserving refreshed copies.
 
 = 0.5.0 =
 * New-install defaults enable site-wide caching for seven days, form-page caching, warming after edits, and a daily pre-cache.

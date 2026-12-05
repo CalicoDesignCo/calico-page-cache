@@ -22,10 +22,11 @@ Version 0.4.1 is the first GitHub-enabled build. Upload it once over an earlier 
 
 Keep a single HTML page-cache owner. Calico skips signed-in visitors, requests with cookies or authorization, and protected and other unsupported views. Use exclusions for personalized or precisely timed content. The form caching option can be disabled when forms need a fresh response.
 
-Clear the cache, disable site-wide caching, or deactivate Calico if a page needs to render fresh. Deactivating stops queued pre-caching.
+Clear the cache, disable site-wide caching, or deactivate Calico if a page needs to render fresh. **Clear Calico Cache** invalidates copies immediately and queues cleanup of older Calico database entries through WordPress Cron. Copies stored in a persistent object cache expire through that cache. Deactivation stops Calico’s background jobs.
 
 ## Changelog
 
+- **0.5.1** — Clear Calico Cache now queues targeted database cleanup and preserves refreshed copies.
 - **0.5.0** — New-install presets, summary stats for the last pre-cache, and the cat-and-lightning icon in the toolbar.
 - **0.4.1** — First public release with native WordPress updates from GitHub.
 - **0.4.0** — Added warming after edits and a dedicated WordPress sidebar menu.

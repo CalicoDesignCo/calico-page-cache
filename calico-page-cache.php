@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Calico Page Cache
  * Description: Site-wide HTML caching for eligible public content, with exclusions by page name.
- * Version: 0.5.0
+ * Version: 0.5.1
  * Plugin URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Update URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Requires at least: 6.5
@@ -20,11 +20,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 const SETTINGS = 'calico_page_cache_settings';
 const GENERATION = 'calico_page_cache_generation';
+const CACHE_KEY_PREFIX = 'calico_page_cache_v2_';
 const MAX_BYTES = 1048576;
 const UNITS = array( 'minutes' => 60, 'hours' => 3600, 'days' => 86400 );
 const DEFAULT_DURATION = array( 'amount' => 1, 'unit' => 'minutes' );
 
 require_once __DIR__ . '/precache.php';
+require_once __DIR__ . '/cache-cleanup.php';
 require_once __DIR__ . '/updater.php';
 
 Updater::register( __FILE__ );
@@ -76,7 +78,7 @@ function has_other_page_cache() {
 }
 
 function cache_key( $page_id, $device ) {
-	return 'calico_page_cache_v2_' . $page_id . '_' . $device;
+	return CACHE_KEY_PREFIX . $page_id . '_' . $device;
 }
 
 function clear_cache() {
@@ -133,10 +135,12 @@ function prune_legacy_entries( $previous ) {
 function deactivate_plugin() {
 	clear_cache();
 	stop_precache();
+	stop_cache_cleanup();
 }
 
 function uninstall() {
 	stop_precache();
+	stop_cache_cleanup();
 	delete_site_transient( Updater::CACHE );
 	delete_option( PRECACHE_REPORT );
 	prune_legacy_entries( get_option( SETTINGS, array() ) );
@@ -474,6 +478,7 @@ function clear_from_admin() {
 	}
 	check_admin_referer( 'calico_page_cache_clear' );
 	clear_cache();
+	queue_cache_cleanup();
 	$settings = settings_url();
 	$from_toolbar = isset( $_GET['calico_toolbar'] );
 	$destination = $from_toolbar ? wp_get_referer() : false;
@@ -687,7 +692,7 @@ function render_settings() {
 		</form>
 		<h2>Check the cache</h2>
 		<p>Open a public permalink in a private window and reload it. In your browser’s Network tab, the document’s <code>X-Calico-Page-Cache</code> header should go from <code>MISS</code> to <code>HIT</code> before the duration expires. <code>BYPASS</code> includes a reason.</p>
-		<p>While signed in, the toolbar shows a green light when a public copy of the URL is cached for this device and a red light when it isn’t. Reload to refresh the light. Use <strong>Clear Calico Cache</strong> in the toolbar or here to invalidate all saved pages.</p>
+		<p>While signed in, the toolbar shows a green light when a public copy of the URL is cached for this device and a red light when it isn’t. Reload to refresh the light. <strong>Clear Calico Cache</strong> makes saved pages unusable immediately and queues removal of old Calico copies from the database.</p>
 	</div>
 	<script>
 		(() => {
