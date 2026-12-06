@@ -128,7 +128,7 @@ function stop_precache() {
 function edited_page_url( $page_id ) {
 	$config = settings();
 	if ( ! $config['warm_on_edit'] || ! precache_available( $config )
-		|| ! $page_id || in_array( $page_id, $config['exclusions'], true ) ) {
+		|| ! $page_id || page_exclusion_reason( $config, $page_id ) ) {
 		return '';
 	}
 
@@ -262,7 +262,7 @@ function run_precache_batch() {
 	$home_id = 'page' === get_option( 'show_on_front' ) ? (int) get_option( 'page_on_front' ) : 0;
 	if ( ! $job ) {
 		$job = array( 'cursor' => 0, 'warmed' => 0, 'hits' => 0, 'skips' => 0, 'errors' => 0 );
-		if ( ! in_array( $home_id, $config['exclusions'], true ) ) {
+		if ( ! page_exclusion_reason( $config, $home_id ) ) {
 			precache_url( home_url( '/' ), $job );
 		}
 	}
@@ -270,7 +270,7 @@ function run_precache_batch() {
 	$ids = precache_post_ids( $job['cursor'] );
 	foreach ( array_slice( $ids, 0, PRECACHE_BATCH_SIZE ) as $id ) {
 		$job['cursor'] = $id;
-		if ( $id !== $home_id && ! in_array( $id, $config['exclusions'], true ) ) {
+		if ( $id !== $home_id && ! page_exclusion_reason( $config, $id ) ) {
 			precache_url( get_permalink( $id ), $job );
 		}
 	}

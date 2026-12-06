@@ -1,7 +1,7 @@
 === Calico Page Cache ===
 Requires at least: 6.5
 Requires PHP: 7.4
-Stable tag: 0.5.1
+Stable tag: 0.6.0
 License: GPL-2.0-or-later
 
 Site-wide HTML caching for eligible public content on single-site WordPress installations.
@@ -23,6 +23,8 @@ Canonical public pages, posts, eligible public custom post types, and the main b
 
 WordPress post updates, Elementor editor saves and menu updates invalidate Calico entries. Exclude pages that depend on server-rendered popups, banners or calendars when they must change at an exact time.
 
+Under Tracking protection, select confirmation pages or other pages that rely on WordPress rendering to send tracking events or generate per-visit event IDs. These pages render fresh and are skipped by both warmers. Browser-side tracking code stays in cached HTML. Calico uses conservative request and response checks for cookies and URL parameters. Verify conversion delivery with your tracking provider.
+
 Use one HTML caching layer for the test. Calico detects an active WordPress advanced-cache.php drop-in. Host-level and CDN page caching must be checked at the host or CDN. Calico uses WordPress transients and does not edit wp-config.php, .htaccess or CDN settings.
 
 == Pre-caching ==
@@ -42,6 +44,9 @@ Install version 0.4.1 once from the GitHub release ZIP. After that, use Dashboar
 If a page needs to render fresh, use Clear Calico Cache in the admin toolbar or turn off site-wide caching in the plugin settings. Clear Calico Cache discards old copies immediately and uses WordPress Cron to remove invalidated Calico HTML stored in the database in small batches. Copies stored in a persistent object cache expire through that cache. Deactivating Calico stops its background jobs.
 
 == Changelog ==
+
+= 0.6.0 =
+* Added Tracking protection for pages that need WordPress to render each visit for conversion tracking. Both warmers skip these pages.
 
 = 0.5.1 =
 * Clear Calico Cache now queues removal of invalidated Calico database copies while preserving refreshed copies.

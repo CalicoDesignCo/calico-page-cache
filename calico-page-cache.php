@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Calico Page Cache
  * Description: Site-wide HTML caching for eligible public content, with exclusions by page name.
- * Version: 0.5.1
+ * Version: 0.6.0
  * Plugin URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Update URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Requires at least: 6.5
@@ -56,7 +56,7 @@ register_uninstall_hook( __FILE__, __NAMESPACE__ . '\\uninstall' );
 function settings() {
 	$config = get_option( SETTINGS, array() );
 	if ( isset( $config['exclusions'] ) ) {
-		return $config + array( 'cache_forms' => true, 'precache' => DEFAULT_PRECACHE, 'warm_on_edit' => true );
+		return $config + array( 'tracking_pages' => array(), 'cache_forms' => true, 'precache' => DEFAULT_PRECACHE, 'warm_on_edit' => true );
 	}
 
 	// An enabled 0.1 configuration applied only to specific pages.
@@ -67,6 +67,7 @@ function settings() {
 			return isset( $row['duration'] );
 		} ),
 		'exclusions' => array(),
+		'tracking_pages' => array(),
 		'cache_forms' => true,
 		'precache'   => DEFAULT_PRECACHE,
 		'warm_on_edit' => true,
@@ -106,7 +107,7 @@ function initialize_settings() {
 }
 
 function settings_changed( $previous, $current ) {
-	$cache_settings = array( 'enabled', 'global', 'pages', 'exclusions', 'cache_forms' );
+	$cache_settings = array( 'enabled', 'global', 'pages', 'exclusions', 'tracking_pages', 'cache_forms' );
 	foreach ( $cache_settings as $key ) {
 		if ( ( $previous[ $key ] ?? null ) !== ( $current[ $key ] ?? null ) ) {
 			clear_cache();
@@ -165,6 +166,13 @@ function request_url() {
 		. ( $_SERVER['REQUEST_URI'] ?? '' );
 }
 
+function page_exclusion_reason( $config, $page_id ) {
+	if ( in_array( $page_id, $config['tracking_pages'], true ) ) {
+		return 'tracking-protected';
+	}
+	return in_array( $page_id, $config['exclusions'], true ) ? 'excluded' : '';
+}
+
 function content_bypass_reason( $config, $page_id ) {
 	if ( ! $config['enabled'] ) {
 		return 'disabled';
@@ -175,8 +183,9 @@ function content_bypass_reason( $config, $page_id ) {
 	if ( is_preview() || is_customize_preview() || is_embed() || is_feed() || is_trackback() || is_paged() || is_404() ) {
 		return 'unsupported-view';
 	}
-	if ( in_array( $page_id, $config['exclusions'], true ) ) {
-		return 'excluded';
+	$exclusion = page_exclusion_reason( $config, $page_id );
+	if ( $exclusion ) {
+		return $exclusion;
 	}
 	if ( ! is_home() && ( ! is_singular() || ! is_cacheable_post_type( get_post_type( $page_id ) ) ) ) {
 		return 'unsupported-view';
@@ -391,17 +400,21 @@ function sanitize_settings( $input ) {
 		return settings();
 	}
 
-	$exclusions = array();
-	foreach ( (array) ( $input['exclusions'] ?? array() ) as $raw_id ) {
-		if ( '' === $raw_id ) {
-			continue;
+	$page_lists = array();
+	foreach ( array( 'exclusions', 'tracking_pages' ) as $list ) {
+		$selected = array();
+		foreach ( (array) ( $input[ $list ] ?? array() ) as $raw_id ) {
+			if ( '' === $raw_id ) {
+				continue;
+			}
+			$page_id = sanitize_content_id( $raw_id );
+			if ( false === $page_id ) {
+				add_settings_error( SETTINGS, 'calico_invalid_exclusion', 'Select published content from the page dropdowns. Your previous settings were kept.' );
+				return settings();
+			}
+			$selected[ $page_id ] = $page_id;
 		}
-		$page_id = sanitize_content_id( $raw_id );
-		if ( false === $page_id ) {
-			add_settings_error( SETTINGS, 'calico_invalid_exclusion', 'Select published content from the exclusion dropdown. Your previous settings were kept.' );
-			return settings();
-		}
-		$exclusions[ $page_id ] = $page_id;
+		$page_lists[ $list ] = array_values( $selected );
 	}
 
 	$pages = array();
@@ -423,7 +436,8 @@ function sanitize_settings( $input ) {
 		'enabled'    => ! empty( $input['enabled'] ),
 		'global'     => $global,
 		'pages'      => $pages,
-		'exclusions' => array_values( $exclusions ),
+		'exclusions' => $page_lists['exclusions'],
+		'tracking_pages' => $page_lists['tracking_pages'],
 		'cache_forms' => ! empty( $input['cache_forms'] ),
 		'precache'   => $precache,
 		'warm_on_edit' => ! empty( $input['warm_on_edit'] ),
@@ -604,10 +618,10 @@ function page_row( $choices, $index, $row = array() ) {
 	<?php
 }
 
-function exclusion_row( $choices, $page_id = '' ) {
+function exclusion_row( $choices, $page_id = '', $list = 'exclusions' ) {
 	?>
 	<tr>
-		<td><?php content_select( SETTINGS . '[exclusions][]', $page_id, $choices ); ?></td>
+		<td><?php content_select( SETTINGS . '[' . $list . '][]', $page_id, $choices ); ?></td>
 		<td><button type="button" class="button-link-delete" data-remove-page>Remove</button></td>
 	</tr>
 	<?php
@@ -668,8 +682,24 @@ function render_settings() {
 				<p><button type="button" class="button" data-add-page>Add exclusion</button></p>
 			</section>
 			<section data-calico-page-list>
+				<h2>Tracking protection</h2>
+				<p>Calico keeps tracking code in cached HTML. Your tracking tools control which pages and events they track.</p>
+				<p id="calico-cache-tracking-help">Choose thank-you pages, order confirmations, or other pages where WordPress must run on every visit to send a conversion or generate a unique event ID. Calico renders these pages fresh and skips them during pre-caching and warming after edits.</p>
+				<table class="widefat striped" aria-describedby="calico-cache-tracking-help">
+					<thead><tr><th scope="col">Pages kept out of the cache for tracking</th><th scope="col">Actions</th></tr></thead>
+					<tbody>
+						<?php foreach ( $config['tracking_pages'] ?: array( '' ) as $page_id ) : ?>
+							<?php exclusion_row( $choices, $page_id, 'tracking_pages' ); ?>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+				<template><?php exclusion_row( $choices, '', 'tracking_pages' ); ?></template>
+				<p><button type="button" class="button" data-add-page>Add tracking-sensitive page</button></p>
+				<p>Calico also skips visits with cookies or URL parameters, including ad-click IDs, and responses that set cookies. These checks apply to each visit, so a page can be cacheable for one visitor and render fresh for another. Test important conversions with your tracking provider before relying on a cached page.</p>
+			</section>
+			<section data-calico-page-list>
 				<h2>Per-page duration overrides</h2>
-				<p id="calico-cache-pages-help">Choose a page and enter a duration to override the global setting. An exclusion takes priority over an override.</p>
+				<p id="calico-cache-pages-help">Choose a page and enter a duration to override the global setting. Exclusions and tracking protection take priority.</p>
 				<table class="widefat striped" aria-describedby="calico-cache-pages-help">
 					<thead><tr><th scope="col">Page or post</th><th scope="col">Cache duration</th><th scope="col">Actions</th></tr></thead>
 					<tbody>
