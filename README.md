@@ -16,6 +16,8 @@ On a public permalink, check the `X-Calico-Page-Cache` response header for `HIT`
 
 **Cache stats** at the top of the settings page summarizes newly cached, already cached, skipped and unsuccessful desktop and mobile copies from the last completed whole-site pre-cache.
 
+Open **Pre-cache Report** to see why each affected URL was skipped or unsuccessful on desktop and mobile. Each completed whole-site run replaces the previous report.
+
 Version 0.4.1 is the first GitHub-enabled build. Upload it once over an earlier installation. Future stable releases appear in **Dashboard → Updates**. Use **Check again** to refresh the update list.
 
 ## Limits and recovery
@@ -30,6 +32,7 @@ Clear the cache, disable site-wide caching, or deactivate Calico if a page needs
 
 ## Changelog
 
+- **0.7.0** — Added per-page pre-cache diagnostics, searchable page selectors, and clearer settings sections.
 - **0.6.1** — Added opt-in support for cacheable responses that set only the official Meta Pixel browser cookie.
 - **0.6.0** — Added Tracking protection and named exclusions for pages that rely on server-side conversion tracking.
 - **0.5.1** — Clear Calico Cache now queues targeted database cleanup and preserves refreshed copies.

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Calico Page Cache
  * Description: Site-wide HTML caching for eligible public content, with exclusions by page name.
- * Version: 0.6.1
+ * Version: 0.7.0
  * Plugin URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Update URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Requires at least: 6.5
@@ -42,6 +42,7 @@ add_action( 'admin_init', __NAMESPACE__ . '\\redirect_legacy_settings' );
 add_action( 'admin_menu', __NAMESPACE__ . '\\add_settings_page' );
 add_action( 'admin_bar_menu', __NAMESPACE__ . '\\add_toolbar_item', 90 );
 add_action( 'admin_enqueue_scripts', __NAMESPACE__ . '\\toolbar_styles' );
+add_action( 'admin_enqueue_scripts', __NAMESPACE__ . '\\settings_styles' );
 add_action( 'wp_enqueue_scripts', __NAMESPACE__ . '\\toolbar_styles' );
 add_action( 'admin_post_calico_page_cache_clear', __NAMESPACE__ . '\\clear_from_admin' );
 add_action( 'wp_after_insert_post', __NAMESPACE__ . '\\clear_cache', 10, 0 );
@@ -265,7 +266,7 @@ function meta_browser_cookie( $config ) {
  * Require the same response headers before and after rendering. This avoids
  * replaying HTML that depends on headers added by the template.
  */
-function response_signature( $meta_cookie ) {
+function response_signature( $meta_cookie, &$reason = null ) {
 	if ( headers_sent() || 200 !== http_response_code() ) {
 		return null;
 	}
@@ -287,7 +288,11 @@ function response_signature( $meta_cookie ) {
 			$headers[] = 'set-cookie: _fbp';
 			continue;
 		}
-		if ( in_array( $name, array( 'set-cookie', 'location', 'content-length', 'content-encoding', 'content-disposition' ), true ) ) {
+		if ( 'set-cookie' === $name ) {
+			$reason = 'response-cookies';
+			return null;
+		}
+		if ( in_array( $name, array( 'location', 'content-length', 'content-encoding', 'content-disposition' ), true ) ) {
 			return null;
 		}
 		if ( 'vary' === $name && 'accept-encoding' !== strtolower( $value ) ) {
@@ -338,9 +343,10 @@ function serve_page() {
 		mark_response( 'BYPASS; tracking-response' );
 		return;
 	}
-	$signature = response_signature( $meta_cookie );
+	$header_reason = null;
+	$signature = response_signature( $meta_cookie, $header_reason );
 	if ( null === $signature ) {
-		mark_response( 'BYPASS; response-headers' );
+		mark_response( 'BYPASS; ' . ( $header_reason ?: 'response-headers' ) );
 		return;
 	}
 
@@ -371,9 +377,10 @@ function serve_page() {
 
 			$last_error = error_get_last();
 			$fatal = $last_error && in_array( $last_error['type'], array( E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR ), true );
-			if ( $fatal || $signature !== response_signature( $meta_cookie )
+			$header_reason = null;
+			if ( $fatal || $signature !== response_signature( $meta_cookie, $header_reason )
 				|| ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || session_status() === PHP_SESSION_ACTIVE ) {
-				mark_response( 'BYPASS; response-changed' );
+				mark_response( 'BYPASS; ' . ( $header_reason ?: 'response-changed' ) );
 				return $html;
 			}
 			if ( $signature['meta_cookie'] ) {
@@ -518,8 +525,9 @@ function add_settings_page() {
 	);
 }
 
-function settings_url() {
-	return admin_url( 'admin.php?page=calico-page-cache' );
+function settings_url( $view = 'settings' ) {
+	$url = admin_url( 'admin.php?page=calico-page-cache' );
+	return 'report' === $view ? add_query_arg( 'tab', 'report', $url ) : $url;
 }
 
 function redirect_legacy_settings() {
@@ -611,6 +619,24 @@ function duration_fields( $name, $duration, $label, $optional = false ) {
 	<?php
 }
 
+function settings_styles( $hook ) {
+	if ( 'toplevel_page_calico-page-cache' === $hook ) {
+		wp_enqueue_style( 'calico-page-cache-settings', plugins_url( 'admin.css', __FILE__ ), array(), filemtime( __DIR__ . '/admin.css' ) );
+	}
+}
+
+function settings_toggle( $key, $checked, $label, $description = '' ) {
+	?>
+	<label class="calico-cache-toggle">
+		<input type="checkbox" role="switch" name="<?php echo esc_attr( SETTINGS . '[' . $key . ']' ); ?>" value="1"
+			<?php checked( $checked ); ?>
+			<?php if ( $description ) : ?>aria-describedby="<?php echo esc_attr( $description ); ?>"<?php endif; ?>>
+		<span class="calico-cache-toggle-track" aria-hidden="true"></span>
+		<span><?php echo esc_html( $label ); ?></span>
+	</label>
+	<?php
+}
+
 function content_choices() {
 	$groups = array();
 	if ( 'posts' === get_option( 'show_on_front' ) ) {
@@ -639,6 +665,8 @@ function content_choices() {
 
 function content_select( $name, $selected, $choices ) {
 	?>
+	<div class="calico-cache-picker">
+	<input type="search" class="calico-cache-filter" placeholder="Filter by title or slug" aria-label="Filter published pages and posts" hidden>
 	<select name="<?php echo esc_attr( $name ); ?>" aria-label="Published page or post">
 		<option value="">Choose by name</option>
 		<?php foreach ( $choices as $label => $options ) : ?>
@@ -649,6 +677,7 @@ function content_select( $name, $selected, $choices ) {
 			</optgroup>
 		<?php endforeach; ?>
 	</select>
+	</div>
 	<?php
 }
 
@@ -677,12 +706,17 @@ function render_settings() {
 		return;
 	}
 	$config = settings();
-	$choices = content_choices();
+	$view = 'report' === ( $_GET['tab'] ?? '' ) ? 'report' : 'settings';
 	?>
-	<div class="wrap">
+	<div class="wrap calico-cache-admin">
 		<h1>Calico Page Cache</h1>
+		<nav class="nav-tab-wrapper" aria-label="Calico Page Cache">
+			<?php foreach ( array( 'settings' => 'Settings', 'report' => 'Pre-cache Report' ) as $tab => $label ) : ?>
+				<a href="<?php echo esc_url( settings_url( $tab ) ); ?>" class="nav-tab<?php echo $view === $tab ? ' nav-tab-active' : ''; ?>"
+					<?php if ( $view === $tab ) : ?>aria-current="page"<?php endif; ?>><?php echo esc_html( $label ); ?></a>
+			<?php endforeach; ?>
+		</nav>
 		<?php settings_errors(); ?>
-		<p>Turn on site-wide caching to serve saved copies of eligible public pages and posts to signed-out visitors. Choose what to skip by name under <strong>Excluded pages</strong>, then save your changes.</p>
 		<?php if ( isset( $_GET['calico_cache_cleared'] ) ) : ?>
 			<div class="notice notice-success is-dismissible"><p>Calico page cache cleared.</p></div>
 		<?php endif; ?>
@@ -692,13 +726,23 @@ function render_settings() {
 			<div class="notice notice-warning"><p>A WordPress page-cache drop-in is active. Calico is bypassing requests.</p></div>
 		<?php endif; ?>
 		<?php precache_admin_notice(); ?>
+		<?php if ( 'report' === $view ) : ?>
+			<?php render_precache_report( $config ); ?>
+		</div>
+			<?php return; ?>
+		<?php endif; ?>
+		<?php $choices = content_choices(); ?>
+		<div class="calico-cache-actions"><?php render_precache_controls( $config ); ?></div>
 		<?php render_cache_stats(); ?>
 		<form action="options.php" method="post">
 			<?php settings_fields( SETTINGS ); ?>
+			<section class="card calico-cache-card">
+			<h2>Cache behavior</h2>
+			<p>Save public page HTML for eligible signed-out visits. Set the default lifetime here.</p>
 			<table class="form-table" role="presentation">
 				<tr>
 					<th scope="row">Site-wide caching</th>
-					<td><label><input type="checkbox" name="<?php echo esc_attr( SETTINGS ); ?>[enabled]" value="1" <?php checked( $config['enabled'] ); ?>> Enable caching across the site</label></td>
+					<td><?php settings_toggle( 'enabled', $config['enabled'], 'Enable caching across the site' ); ?></td>
 				</tr>
 				<tr>
 					<th scope="row">Global cache duration</th>
@@ -707,12 +751,13 @@ function render_settings() {
 				<tr>
 					<th scope="row">Pages with forms</th>
 					<td>
-						<label><input type="checkbox" name="<?php echo esc_attr( SETTINGS ); ?>[cache_forms]" value="1" <?php checked( $config['cache_forms'] ); ?>> Cache pages that contain forms</label>
-						<p class="description">Turn this off if forms need to be generated on every visit. For a single form that needs fresh tokens, exclude its page below or give it a shorter duration.</p>
+						<?php settings_toggle( 'cache_forms', $config['cache_forms'], 'Cache pages that contain forms', 'calico-forms-help' ); ?>
+						<p class="description" id="calico-forms-help">Turn this off if forms need to be generated on every visit. For a single form that needs fresh tokens, exclude its page below.</p>
 					</td>
 				</tr>
 			</table>
-			<section data-calico-page-list>
+			</section>
+			<section class="card calico-cache-card" data-calico-page-list>
 				<h2>Excluded pages</h2>
 				<p id="calico-cache-exclusion-help">Pick pages whose content changes by visitor or on a schedule, such as a page with a timed promotion. Signed-in visits, checkout and account pages are automatically skipped.</p>
 				<table class="widefat striped" aria-describedby="calico-cache-exclusion-help">
@@ -726,7 +771,7 @@ function render_settings() {
 				<template><?php exclusion_row( $choices ); ?></template>
 				<p><button type="button" class="button" data-add-page>Add exclusion</button></p>
 			</section>
-			<section data-calico-page-list>
+			<section class="card calico-cache-card" data-calico-page-list>
 				<h2>Tracking protection</h2>
 				<p>Calico keeps tracking code in cached HTML. Your tracking tools control which pages and events they track.</p>
 				<p id="calico-cache-tracking-help">Choose thank-you pages, order confirmations, or other pages where WordPress must run on every visit to send a conversion or generate a unique event ID. Calico renders these pages fresh and skips them during pre-caching and warming after edits.</p>
@@ -741,10 +786,11 @@ function render_settings() {
 				<template><?php exclusion_row( $choices, '', 'tracking_pages' ); ?></template>
 				<p><button type="button" class="button" data-add-page>Add tracking-sensitive page</button></p>
 				<p>Calico skips visits with cookies or URL parameters, including ad-click IDs. It also skips responses that set cookies unless the Meta option below applies.</p>
-				<p><label><input type="checkbox" name="<?php echo esc_attr( SETTINGS ); ?>[meta_cookie_compat]" value="1" <?php checked( $config['meta_cookie_compat'] ); ?>> Allow the official Meta Pixel plugin to set its browser cookie on cacheable pages</label></p>
-				<p class="description">Off by default. Tested with Meta Pixel plugin 5.2.2. Eligible visits can use cached HTML while Meta sets a fresh <code>_fbp</code> cookie. Use the page list above for conversions that depend on WordPress rendering. Verify an inquiry in Meta Test Events before enabling this on a live site.</p>
+				<h3>Meta Pixel compatibility</h3>
+				<p><?php settings_toggle( 'meta_cookie_compat', $config['meta_cookie_compat'], 'Allow Meta Pixel to set its browser cookie on cached pages', 'calico-meta-help' ); ?></p>
+				<p class="description" id="calico-meta-help">For the official Meta Pixel plugin 5.2.2. Meta can still set a fresh <code>_fbp</code> cookie. Keep conversion pages that need WordPress rendering in the list above, and verify a test conversion before enabling this on a live site.</p>
 			</section>
-			<section data-calico-page-list>
+			<section class="card calico-cache-card" data-calico-page-list>
 				<h2>Per-page duration overrides</h2>
 				<p id="calico-cache-pages-help">Choose a page and enter a duration to override the global setting. Exclusions and tracking protection take priority.</p>
 				<table class="widefat striped" aria-describedby="calico-cache-pages-help">
@@ -758,18 +804,18 @@ function render_settings() {
 				<template><?php page_row( $choices, '__row__' ); ?></template>
 				<p><button type="button" class="button" data-add-page>Add duration override</button></p>
 			</section>
-			<?php render_precache_settings( $config ); ?>
+			<section class="card calico-cache-card"><?php render_precache_settings( $config ); ?></section>
 			<?php submit_button(); ?>
 		</form>
-		<?php render_precache_controls( $config ); ?>
 		<form action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" method="post">
 			<input type="hidden" name="action" value="calico_page_cache_clear">
 			<?php wp_nonce_field( 'calico_page_cache_clear' ); ?>
 			<?php submit_button( 'Clear Calico Cache', 'secondary', 'submit', false ); ?>
 		</form>
-		<h2>Check the cache</h2>
+		<details class="calico-cache-help"><summary>How to check the cache</summary>
 		<p>Open a public permalink in a private window and reload it. In your browser’s Network tab, the document’s <code>X-Calico-Page-Cache</code> header should go from <code>MISS</code> to <code>HIT</code> before the duration expires. <code>BYPASS</code> includes a reason.</p>
 		<p>While signed in, the toolbar shows a green light when a public copy of the URL is cached for this device and a red light when it isn’t. Reload to refresh the light. <strong>Clear Calico Cache</strong> makes saved pages unusable immediately and queues removal of old Calico copies from the database.</p>
+		</details>
 	</div>
 	<script>
 		(() => {
@@ -785,6 +831,31 @@ function render_settings() {
 			frequency.addEventListener('change', updatePrecacheFields);
 			updatePrecacheFields();
 
+			function initPicker(picker) {
+				const filter = picker.querySelector('input');
+				const select = picker.querySelector('select');
+				const groups = Array.from(select.querySelectorAll('optgroup'), group => group.cloneNode(true));
+				filter.hidden = false;
+				filter.addEventListener('input', () => {
+					const query = filter.value.trim().toLocaleLowerCase();
+					const selected = select.value;
+					select.querySelectorAll('optgroup').forEach(group => group.remove());
+					for (const original of groups) {
+						const group = original.cloneNode(false);
+						for (const option of original.children) {
+							if (option.value === selected || option.textContent.toLocaleLowerCase().includes(query)) {
+								group.append(option.cloneNode(true));
+							}
+						}
+						if (group.children.length) {
+							select.append(group);
+						}
+					}
+					select.value = selected;
+				});
+			}
+			document.querySelectorAll('.calico-cache-picker').forEach(initPicker);
+
 			for (const list of document.querySelectorAll('[data-calico-page-list]')) {
 				const rows = list.querySelector('tbody');
 				const addButton = list.querySelector('[data-add-page]');
@@ -797,14 +868,16 @@ function render_settings() {
 						field.name = field.name.replace('__row__', nextIndex);
 					}
 					nextIndex += 1;
-					const select = fragment.querySelector('select');
+					const picker = fragment.querySelector('.calico-cache-picker');
+					initPicker(picker);
 					rows.append(fragment);
-					select.focus();
+					picker.querySelector('input').focus();
 				});
 
 				rows.addEventListener('click', (event) => {
 					if (event.target.matches('[data-remove-page]')) {
 						event.target.closest('tr').remove();
+						addButton.focus();
 						addButton.focus();
 					}
 				});

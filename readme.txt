@@ -1,7 +1,7 @@
 === Calico Page Cache ===
 Requires at least: 6.5
 Requires PHP: 7.4
-Stable tag: 0.6.1
+Stable tag: 0.7.0
 License: GPL-2.0-or-later
 
 Site-wide HTML caching for eligible public content on single-site WordPress installations.
@@ -35,6 +35,8 @@ Open Calico Page Cache and choose a repeating interval in minutes, hours or days
 
 Save the settings to schedule the next run, or click Pre-cache Now to queue a background run immediately. Both need site-wide caching enabled. Pre-caching makes same-site requests in batches for desktop and mobile and follows the existing exclusions and bypass rules. Fresh entries are reused and keep their original expiration. Cache stats at the top of the settings page show how many copies the last completed whole-site run filled, reused, skipped or could not confirm.
 
+The Pre-cache Report tab lists skipped and unsuccessful URLs with separate reasons for desktop and mobile. The latest completed whole-site run replaces the previous report.
+
 WordPress Cron can run late if the site has little traffic. Pre-caching also needs the host to allow WordPress to connect to the public site over HTTP or HTTPS.
 
 Warm the edited page after saving is on by default. Calico queues the published URL roughly 20 seconds after a WordPress or Elementor save, combining saves for the same URL while its job is pending. The job follows the current exclusions and form setting, warms desktop and mobile, and works with the site-wide pre-cache schedule off. Clear the checkbox to turn off this behavior.
@@ -46,6 +48,10 @@ Install version 0.4.1 once from the GitHub release ZIP. After that, use Dashboar
 If a page needs to render fresh, use Clear Calico Cache in the admin toolbar or turn off site-wide caching in the plugin settings. Clear Calico Cache discards old copies immediately and uses WordPress Cron to remove invalidated Calico HTML stored in the database in small batches. Copies stored in a persistent object cache expire through that cache. Deactivating Calico stops its background jobs.
 
 == Changelog ==
+
+= 0.7.0 =
+* Added a latest-run Pre-cache Report with per-URL and per-device explanations.
+* Reorganized settings and added switches and searchable page selectors.
 
 = 0.6.1 =
 * Added opt-in support for cacheable HTML responses that set only the official Meta Pixel browser cookie.

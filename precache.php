@@ -21,6 +21,39 @@ const DEFAULT_PRECACHE = array(
 	'time'      => '03:00',
 );
 const WEEKDAYS = array( 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday' );
+const PRECACHE_REASONS = array(
+	'authorization'                 => 'The request included authorization.',
+	'cache-opt-out-or-session'       => 'WordPress opted out of page caching or started a PHP session.',
+	'conditional-or-range'          => 'The request asked for a partial or conditional response.',
+	'contains-form'                 => 'This page contains a form, and form-page caching is off.',
+	'cookies'                       => 'The request included a visitor cookie.',
+	'disabled'                      => 'Site-wide caching is off.',
+	'excluded'                      => 'Listed under Excluded pages.',
+	'incomplete-or-large-html'      => 'The HTML was incomplete or exceeded the 1 MiB cache limit.',
+	'method'                        => 'Only full GET requests can be cached.',
+	'missing-cache-header'          => 'The page responded, but Calico’s cache header was missing.',
+	'noncanonical-url'              => 'The requested URL did not match the canonical permalink.',
+	'other-bypass'                  => 'Calico skipped the response for an unrecognized reason.',
+	'protected-page'               => 'The page is unpublished or password-protected.',
+	'query-string'                 => 'The URL included query parameters.',
+	'request-connect'               => 'WordPress could not resolve or connect to the site.',
+	'request-failed'                => 'WordPress could not complete the request.',
+	'request-timeout'               => 'WordPress timed out waiting for the site.',
+	'request-tls'                   => 'WordPress could not establish a secure HTTPS connection.',
+	'response-changed'              => 'The response changed during rendering or opted out of caching.',
+	'response-cookies'              => 'The response set a cookie that Calico could not safely cache.',
+	'response-headers'              => 'The response headers did not allow Calico to reuse the HTML.',
+	'signed-in'                     => 'The request was signed in.',
+	'storage'                       => 'Calico could not save the HTML.',
+	'streamed-response'             => 'The response was sent in chunks instead of as complete HTML.',
+	'tracking-protected'            => 'Listed under Tracking protection.',
+	'tracking-response'             => 'The response needed fresh tracking data or had a pending tracking event.',
+	'unknown-cache-status'          => 'The cache header contained an unrecognized status.',
+	'unsupported-cache-environment' => 'Another WordPress page cache is active, or the site uses multisite.',
+	'unsupported-view'              => 'Calico does not cache this type of page or view.',
+	'unusable-permalink'            => 'The permalink is missing, has query parameters, or is outside this site.',
+	'woocommerce'                   => 'WooCommerce cart, checkout, and account views render fresh.',
+);
 
 add_action( PRECACHE_EVENT, __NAMESPACE__ . '\\run_scheduled_precache' );
 add_action( PRECACHE_BATCH, __NAMESPACE__ . '\\run_precache_batch' );
@@ -184,7 +217,7 @@ function queue_precache_from_admin() {
 	}
 	check_admin_referer( PRECACHE_EVENT );
 	$status = enqueue_precache() ? 'queued' : 'unavailable';
-	wp_safe_redirect( add_query_arg( 'calico_precache', $status, settings_url() ) );
+	wp_safe_redirect( add_query_arg( 'calico_precache', $status, settings_url( 'report' ) ) );
 	exit;
 }
 
@@ -225,29 +258,59 @@ function precache_visit( $url, $mobile ) {
 		'user-agent'          => $mobile ? 'Calico Page Cache Pre-cache Mobile' : 'Calico Page Cache Pre-cache',
 		'headers'             => array( 'Sec-CH-UA-Mobile' => $mobile ? '?1' : '?0' ),
 	) );
-	if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
-		return 'errors';
+	if ( is_wp_error( $response ) ) {
+		$message = $response->get_error_message();
+		$reason = 'request-failed';
+		if ( preg_match( '/\btimed? ?out\b|\bcURL error 28\b/i', $message ) ) {
+			$reason = 'request-timeout';
+		} elseif ( preg_match( '/\bcURL error (?:5|6|7)\b/i', $message ) ) {
+			$reason = 'request-connect';
+		} elseif ( preg_match( '/\bcURL error (?:35|51|60|77)\b/i', $message ) ) {
+			$reason = 'request-tls';
+		}
+		return array( 'result' => 'errors', 'reason' => $reason );
 	}
+	$code = (int) wp_remote_retrieve_response_code( $response );
+	if ( 200 !== $code ) {
+		return array( 'result' => 'errors', 'reason' => 'http-status', 'http' => $code );
+	}
+
 	$status = wp_remote_retrieve_header( $response, 'x-calico-page-cache' );
-	if ( ! is_string( $status ) ) {
-		return 'errors';
+	if ( 'MISS' === $status || 'HIT' === $status ) {
+		return array( 'result' => 'MISS' === $status ? 'warmed' : 'hits' );
 	}
-	if ( 'MISS' === $status ) {
-		return 'warmed';
+	if ( is_string( $status ) && 0 === strpos( $status, 'BYPASS;' ) ) {
+		$reason = trim( substr( $status, strlen( 'BYPASS;' ) ) );
+		return array(
+			'result' => 'storage' === $reason ? 'errors' : 'skips',
+			'reason' => isset( PRECACHE_REASONS[ $reason ] ) ? $reason : 'other-bypass',
+		);
 	}
-	if ( 'HIT' === $status ) {
-		return 'hits';
-	}
-	return 0 === strpos( $status, 'BYPASS;' ) ? 'skips' : 'errors';
+	return array( 'result' => 'errors', 'reason' => empty( $status ) ? 'missing-cache-header' : 'unknown-cache-status' );
 }
 
-function precache_url( $url, &$job ) {
-	if ( ! can_precache_url( $url ) ) {
-		++$job['skips'];
-		return;
+function precache_url( $url, $page_id, $config, &$job ) {
+	$reason = page_exclusion_reason( $config, $page_id );
+	if ( ! $reason && ! can_precache_url( $url ) ) {
+		$reason = 'unusable-permalink';
 	}
-	foreach ( array( false, true ) as $mobile ) {
-		++$job[ precache_visit( $url, $mobile ) ];
+	$issues = array();
+	foreach ( array( 'desktop' => false, 'mobile' => true ) as $device => $mobile ) {
+		$result = $reason ? array( 'result' => 'skips', 'reason' => $reason ) : precache_visit( $url, $mobile );
+		++$job[ $result['result'] ];
+		if ( isset( $result['reason'] ) ) {
+			$issues[ $device ] = $result;
+		}
+	}
+	if ( $issues ) {
+		// Keep the public permalink without credentials, query parameters or fragments.
+		$parts = wp_parse_url( $url );
+		$public_url = '';
+		if ( isset( $parts['host'], $parts['scheme'] ) && in_array( $parts['scheme'], array( 'http', 'https' ), true ) ) {
+			$port = isset( $parts['port'] ) ? ':' . $parts['port'] : '';
+			$public_url = $parts['scheme'] . '://' . $parts['host'] . $port . ( $parts['path'] ?? '/' );
+		}
+		$job['issues'][] = array( 'id' => $page_id, 'url' => $public_url, 'devices' => $issues );
 	}
 }
 
@@ -260,18 +323,16 @@ function run_precache_batch() {
 
 	$job = get_option( PRECACHE_JOB );
 	$home_id = 'page' === get_option( 'show_on_front' ) ? (int) get_option( 'page_on_front' ) : 0;
-	if ( ! $job ) {
-		$job = array( 'cursor' => 0, 'warmed' => 0, 'hits' => 0, 'skips' => 0, 'errors' => 0 );
-		if ( ! page_exclusion_reason( $config, $home_id ) ) {
-			precache_url( home_url( '/' ), $job );
-		}
+	if ( ! isset( $job['issues'] ) ) {
+		$job = array( 'cursor' => 0, 'warmed' => 0, 'hits' => 0, 'skips' => 0, 'errors' => 0, 'issues' => array() );
+		precache_url( home_url( '/' ), $home_id, $config, $job );
 	}
 
 	$ids = precache_post_ids( $job['cursor'] );
 	foreach ( array_slice( $ids, 0, PRECACHE_BATCH_SIZE ) as $id ) {
 		$job['cursor'] = $id;
-		if ( $id !== $home_id && ! page_exclusion_reason( $config, $id ) ) {
-			precache_url( get_permalink( $id ), $job );
+		if ( $id !== $home_id ) {
+			precache_url( get_permalink( $id ), $id, $config, $job );
 		}
 	}
 	if ( count( $ids ) > PRECACHE_BATCH_SIZE ) {
@@ -309,9 +370,9 @@ function render_precache_settings( $config ) {
 	<h2>Pre-cache the site</h2>
 	<p>Pre-caching visits eligible pages in the background for desktop and mobile and follows your exclusion list. It fills missing or expired entries and keeps fresh copies in place.</p>
 	<p>
-		<label><input type="checkbox" name="<?php echo esc_attr( SETTINGS ); ?>[warm_on_edit]" value="1" <?php checked( $config['warm_on_edit'] ); ?>> Warm the edited page after saving</label>
-		<span class="description">Calico queues the edited URL about 20 seconds after the first save and groups saves while the request is queued. This works with the site-wide pre-cache schedule off.</span>
+		<?php settings_toggle( 'warm_on_edit', $config['warm_on_edit'], 'Warm the edited page after saving', 'calico-warm-help' ); ?>
 	</p>
+	<p class="description" id="calico-warm-help">Calico groups quick saves and warms the edited page about 20 seconds after the first save. This also works when the site-wide schedule is off.</p>
 	<p>
 		<label for="calico-precache-frequency">Schedule</label>
 		<select id="calico-precache-frequency" name="<?php echo esc_attr( $name ); ?>[mode]">
@@ -393,6 +454,60 @@ function render_cache_stats() {
 					</div>
 				<?php endforeach; ?>
 			</dl>
+		<?php endif; ?>
+	</section>
+	<?php
+}
+
+function render_precache_report( $config ) {
+	$report = get_option( PRECACHE_REPORT );
+	render_precache_controls( $config );
+	render_cache_stats();
+	?>
+	<section class="card calico-cache-card" aria-labelledby="calico-cache-issues-title">
+		<h2 id="calico-cache-issues-title">Skipped and unsuccessful URLs</h2>
+		<p>Each completed manual or scheduled run replaces this report. Desktop and mobile copies are checked separately. Pages warmed after an edit are outside this report.</p>
+		<?php if ( ! isset( $report['issues'] ) ) : ?>
+			<p>Run <strong>Pre-cache Now</strong> to collect URL details.</p>
+		<?php elseif ( ! $report['issues'] ) : ?>
+			<p>Every eligible copy was cached or already in the cache.</p>
+		<?php else : ?>
+			<div class="calico-cache-table">
+				<table class="widefat striped">
+					<thead><tr><th scope="col">URL</th><th scope="col">Desktop</th><th scope="col">Mobile</th></tr></thead>
+					<tbody>
+						<?php foreach ( $report['issues'] as $row ) : ?>
+							<tr>
+								<th scope="row">
+									<?php if ( $row['url'] ) : ?>
+										<a href="<?php echo esc_url( $row['url'] ); ?>"><?php echo esc_html( $row['url'] ); ?></a>
+									<?php else : ?>
+										<?php echo esc_html( get_the_title( $row['id'] ) ?: 'Permalink unavailable' ); ?>
+									<?php endif; ?>
+								</th>
+								<?php foreach ( array( 'desktop', 'mobile' ) as $device ) : ?>
+									<td>
+										<?php if ( ! isset( $row['devices'][ $device ] ) ) : ?>
+											Cached
+										<?php else : ?>
+											<?php
+											$issue = $row['devices'][ $device ];
+											$reason = $issue['reason'];
+											$description = PRECACHE_REASONS[ $reason ] ?? '';
+											if ( 'http-status' === $reason ) {
+												$description = sprintf( 'The server returned HTTP %d instead of HTTP 200.', $issue['http'] );
+											}
+											?>
+											<strong><?php echo 'skips' === $issue['result'] ? 'Skipped' : 'Unsuccessful'; ?></strong><br>
+											<?php echo esc_html( $description ); ?>
+										<?php endif; ?>
+									</td>
+								<?php endforeach; ?>
+							</tr>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+			</div>
 		<?php endif; ?>
 	</section>
 	<?php
