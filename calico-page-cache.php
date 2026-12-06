@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Calico Page Cache
  * Description: Site-wide HTML caching for eligible public content, with exclusions by page name.
- * Version: 0.6.0
+ * Version: 0.6.1
  * Plugin URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Update URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Requires at least: 6.5
@@ -13,6 +13,11 @@
  */
 
 namespace Calico\PageCache;
+
+use FacebookPixelPlugin\Core\FacebookParamBuilder;
+use FacebookPixelPlugin\Core\FacebookPluginConfig;
+use FacebookPixelPlugin\Core\FacebookServerSideEvent;
+use FacebookPixelPlugin\Core\FacebookSignalState;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -56,7 +61,7 @@ register_uninstall_hook( __FILE__, __NAMESPACE__ . '\\uninstall' );
 function settings() {
 	$config = get_option( SETTINGS, array() );
 	if ( isset( $config['exclusions'] ) ) {
-		return $config + array( 'tracking_pages' => array(), 'cache_forms' => true, 'precache' => DEFAULT_PRECACHE, 'warm_on_edit' => true );
+		return $config + array( 'tracking_pages' => array(), 'meta_cookie_compat' => false, 'cache_forms' => true, 'precache' => DEFAULT_PRECACHE, 'warm_on_edit' => true );
 	}
 
 	// An enabled 0.1 configuration applied only to specific pages.
@@ -68,6 +73,7 @@ function settings() {
 		} ),
 		'exclusions' => array(),
 		'tracking_pages' => array(),
+		'meta_cookie_compat' => false,
 		'cache_forms' => true,
 		'precache'   => DEFAULT_PRECACHE,
 		'warm_on_edit' => true,
@@ -107,7 +113,7 @@ function initialize_settings() {
 }
 
 function settings_changed( $previous, $current ) {
-	$cache_settings = array( 'enabled', 'global', 'pages', 'exclusions', 'tracking_pages', 'cache_forms' );
+	$cache_settings = array( 'enabled', 'global', 'pages', 'exclusions', 'tracking_pages', 'meta_cookie_compat', 'cache_forms' );
 	foreach ( $cache_settings as $key ) {
 		if ( ( $previous[ $key ] ?? null ) !== ( $current[ $key ] ?? null ) ) {
 			clear_cache();
@@ -241,22 +247,44 @@ function visitor_bypass_reason() {
 	return '';
 }
 
+function meta_browser_cookie( $config ) {
+	if ( ! $config['meta_cookie_compat']
+		|| ! defined( FacebookPluginConfig::class . '::PLUGIN_VERSION' )
+		|| '5.2.2' !== FacebookPluginConfig::PLUGIN_VERSION ) {
+		return '';
+	}
+	if ( FacebookSignalState::is_held() || FacebookServerSideEvent::get_instance()->get_num_tracked_events() ) {
+		return false;
+	}
+
+	$value = FacebookParamBuilder::get_fbp();
+	return is_string( $value ) && preg_match( '/^fb\.\d+\.\d+\.\d+(?:\.[A-Za-z0-9_-]+)?$/D', $value ) ? $value : '';
+}
+
 /**
  * Require the same response headers before and after rendering. This avoids
  * replaying HTML that depends on headers added by the template.
  */
-function response_signature() {
+function response_signature( $meta_cookie ) {
 	if ( headers_sent() || 200 !== http_response_code() ) {
 		return null;
 	}
 
 	$headers = array( ($_SERVER['HTTP_HOST'] ?? '') . ($_SERVER['REQUEST_URI'] ?? ''), is_ssl() ? 'https' : 'http' );
 	$is_html = false;
+	$sets_meta_cookie = false;
 	foreach ( headers_list() as $header ) {
 		list( $name, $value ) = explode( ':', $header, 2 );
 		$name = strtolower( $name );
 		$value = trim( $value );
 		if ( 'x-calico-page-cache' === $name ) {
+			continue;
+		}
+		if ( 'set-cookie' === $name && ! $sets_meta_cookie && '' !== $meta_cookie
+			&& '_fbp=' . $meta_cookie === explode( ';', $value, 2 )[0] ) {
+			$sets_meta_cookie = true;
+			// Keep the cookie on this response. Record only its presence for cache comparison.
+			$headers[] = 'set-cookie: _fbp';
 			continue;
 		}
 		if ( in_array( $name, array( 'set-cookie', 'location', 'content-length', 'content-encoding', 'content-disposition' ), true ) ) {
@@ -275,7 +303,7 @@ function response_signature() {
 	}
 
 	sort( $headers, SORT_STRING );
-	return $is_html ? hash( 'sha256', implode( "\n", $headers ) ) : null;
+	return $is_html ? array( 'hash' => hash( 'sha256', implode( "\n", $headers ) ), 'meta_cookie' => $sets_meta_cookie ) : null;
 }
 
 function current_device() {
@@ -305,7 +333,12 @@ function serve_page() {
 		return;
 	}
 
-	$signature = response_signature();
+	$meta_cookie = meta_browser_cookie( $config );
+	if ( false === $meta_cookie ) {
+		mark_response( 'BYPASS; tracking-response' );
+		return;
+	}
+	$signature = response_signature( $meta_cookie );
 	if ( null === $signature ) {
 		mark_response( 'BYPASS; response-headers' );
 		return;
@@ -317,7 +350,10 @@ function serve_page() {
 	$generation = get_option( GENERATION, '' );
 	$cache_forms = $config['cache_forms'];
 	$entry = fresh_entry( $key, $generation, $ttl, $url );
-	if ( $entry && $signature === $entry['headers'] ) {
+	if ( $entry && $signature['hash'] === $entry['headers'] ) {
+		if ( $signature['meta_cookie'] ) {
+			header( 'Cache-Control: private, no-store' );
+		}
 		mark_response( 'HIT' );
 		echo $entry['html']; // Stored public HTML from the WordPress template.
 		exit;
@@ -325,7 +361,7 @@ function serve_page() {
 
 	mark_response( 'MISS' );
 	ob_start(
-		static function ( $html, $phase ) use ( $key, $generation, $signature, $ttl, $url, $cache_forms ) {
+		static function ( $html, $phase ) use ( $key, $generation, $signature, $ttl, $url, $cache_forms, $meta_cookie ) {
 			if ( PHP_OUTPUT_HANDLER_START !== ( $phase & PHP_OUTPUT_HANDLER_START )
 				|| PHP_OUTPUT_HANDLER_FINAL !== ( $phase & PHP_OUTPUT_HANDLER_FINAL )
 				|| ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
@@ -335,10 +371,18 @@ function serve_page() {
 
 			$last_error = error_get_last();
 			$fatal = $last_error && in_array( $last_error['type'], array( E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR ), true );
-			if ( $fatal || $signature !== response_signature()
+			if ( $fatal || $signature !== response_signature( $meta_cookie )
 				|| ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || session_status() === PHP_SESSION_ACTIVE ) {
 				mark_response( 'BYPASS; response-changed' );
 				return $html;
+			}
+			if ( $signature['meta_cookie'] ) {
+				header( 'Cache-Control: private, no-store' );
+				if ( FacebookSignalState::is_held() || FacebookServerSideEvent::get_instance()->get_num_tracked_events()
+					|| false !== strpos( $html, $meta_cookie ) ) {
+					mark_response( 'BYPASS; tracking-response' );
+					return $html;
+				}
 			}
 			if ( strlen( $html ) > MAX_BYTES || ! preg_match( '~</html>\s*$~i', $html ) ) {
 				mark_response( 'BYPASS; incomplete-or-large-html' );
@@ -353,7 +397,7 @@ function serve_page() {
 				$key,
 				array(
 					'generation' => $generation,
-					'headers'    => $signature,
+					'headers'    => $signature['hash'],
 					'html'       => $html,
 					'ttl'        => $ttl,
 					'url'        => $url,
@@ -438,6 +482,7 @@ function sanitize_settings( $input ) {
 		'pages'      => $pages,
 		'exclusions' => $page_lists['exclusions'],
 		'tracking_pages' => $page_lists['tracking_pages'],
+		'meta_cookie_compat' => ! empty( $input['meta_cookie_compat'] ),
 		'cache_forms' => ! empty( $input['cache_forms'] ),
 		'precache'   => $precache,
 		'warm_on_edit' => ! empty( $input['warm_on_edit'] ),
@@ -695,7 +740,9 @@ function render_settings() {
 				</table>
 				<template><?php exclusion_row( $choices, '', 'tracking_pages' ); ?></template>
 				<p><button type="button" class="button" data-add-page>Add tracking-sensitive page</button></p>
-				<p>Calico also skips visits with cookies or URL parameters, including ad-click IDs, and responses that set cookies. These checks apply to each visit, so a page can be cacheable for one visitor and render fresh for another. Test important conversions with your tracking provider before relying on a cached page.</p>
+				<p>Calico skips visits with cookies or URL parameters, including ad-click IDs. It also skips responses that set cookies unless the Meta option below applies.</p>
+				<p><label><input type="checkbox" name="<?php echo esc_attr( SETTINGS ); ?>[meta_cookie_compat]" value="1" <?php checked( $config['meta_cookie_compat'] ); ?>> Allow the official Meta Pixel plugin to set its browser cookie on cacheable pages</label></p>
+				<p class="description">Off by default. Tested with Meta Pixel plugin 5.2.2. Eligible visits can use cached HTML while Meta sets a fresh <code>_fbp</code> cookie. Use the page list above for conversions that depend on WordPress rendering. Verify an inquiry in Meta Test Events before enabling this on a live site.</p>
 			</section>
 			<section data-calico-page-list>
 				<h2>Per-page duration overrides</h2>

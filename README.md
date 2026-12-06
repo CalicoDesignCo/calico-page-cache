@@ -24,10 +24,13 @@ Keep a single HTML page-cache owner. Calico skips signed-in visitors, requests w
 
 Under **Tracking protection**, select pages that rely on WordPress rendering to send a conversion or generate a per-visit event ID. Calico renders these pages fresh and skips them during pre-caching and warming after edits. Browser-side tracking code stays in cached HTML. Check conversion delivery with your tracking provider.
 
+Sites using the official Meta Pixel plugin 5.2.2 can opt in to caching eligible public HTML while Meta sets a fresh `_fbp` browser cookie. The setting defaults to off. Visits that already carry cookies or include ad-click parameters still bypass Calico. Test conversion delivery on staging before enabling it on a live site.
+
 Clear the cache, disable site-wide caching, or deactivate Calico if a page needs to render fresh. **Clear Calico Cache** invalidates copies immediately and queues cleanup of older Calico database entries through WordPress Cron. Copies stored in a persistent object cache expire through that cache. Deactivation stops Calico’s background jobs.
 
 ## Changelog
 
+- **0.6.1** — Added opt-in support for cacheable responses that set only the official Meta Pixel browser cookie.
 - **0.6.0** — Added Tracking protection and named exclusions for pages that rely on server-side conversion tracking.
 - **0.5.1** — Clear Calico Cache now queues targeted database cleanup and preserves refreshed copies.
 - **0.5.0** — New-install presets, summary stats for the last pre-cache, and the cat-and-lightning icon in the toolbar.
