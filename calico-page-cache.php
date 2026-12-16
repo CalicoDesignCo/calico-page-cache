@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Calico Page Cache
  * Description: Site-wide HTML caching for eligible public content, with exclusions by page name.
- * Version: 0.7.0
+ * Version: 0.9.1
  * Plugin URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Update URI: https://github.com/CalicoDesignCo/calico-page-cache
  * Requires at least: 6.5
@@ -30,6 +30,8 @@ const MAX_BYTES = 1048576;
 const UNITS = array( 'minutes' => 60, 'hours' => 3600, 'days' => 86400 );
 const DEFAULT_DURATION = array( 'amount' => 1, 'unit' => 'minutes' );
 
+require_once __DIR__ . '/runtime.php';
+require_once __DIR__ . '/operations.php';
 require_once __DIR__ . '/precache.php';
 require_once __DIR__ . '/cache-cleanup.php';
 require_once __DIR__ . '/updater.php';
@@ -62,7 +64,7 @@ register_uninstall_hook( __FILE__, __NAMESPACE__ . '\\uninstall' );
 function settings() {
 	$config = get_option( SETTINGS, array() );
 	if ( isset( $config['exclusions'] ) ) {
-		return $config + array( 'tracking_pages' => array(), 'meta_cookie_compat' => false, 'cache_forms' => true, 'precache' => DEFAULT_PRECACHE, 'warm_on_edit' => true );
+		return $config + array( 'early' => false, 'early_pages' => array(), 'tracking_pages' => array(), 'analytics_hits' => false, 'timeout' => 8, 'cache_forms' => true, 'precache' => DEFAULT_PRECACHE, 'warm_on_edit' => true );
 	}
 
 	// An enabled 0.1 configuration applied only to specific pages.
@@ -74,7 +76,10 @@ function settings() {
 		} ),
 		'exclusions' => array(),
 		'tracking_pages' => array(),
-		'meta_cookie_compat' => false,
+		'early' => false,
+		'early_pages' => array(),
+		'analytics_hits' => false,
+		'timeout' => 8,
 		'cache_forms' => true,
 		'precache'   => DEFAULT_PRECACHE,
 		'warm_on_edit' => true,
@@ -82,7 +87,7 @@ function settings() {
 }
 
 function has_other_page_cache() {
-	return defined( 'WP_CACHE' ) && WP_CACHE && is_file( WP_CONTENT_DIR . '/advanced-cache.php' );
+	return defined( 'WP_CACHE' ) && WP_CACHE && is_file( early_file() ) && ! own_reader();
 }
 
 function cache_key( $page_id, $device ) {
@@ -98,6 +103,7 @@ function activate_plugin_settings() {
 	if ( null === get_option( SETTINGS, null ) && ! get_option( GENERATION ) ) {
 		$defaults = settings();
 		$defaults['enabled'] = true;
+		$defaults['analytics_hits'] = true;
 		$defaults['global'] = array( 'amount' => 7, 'unit' => 'days' );
 		$defaults['precache'] = array( 'mode' => 'days', 'amount' => 1 ) + DEFAULT_PRECACHE;
 		if ( add_option( SETTINGS, $defaults, '', true ) ) {
@@ -114,7 +120,10 @@ function initialize_settings() {
 }
 
 function settings_changed( $previous, $current ) {
-	$cache_settings = array( 'enabled', 'global', 'pages', 'exclusions', 'tracking_pages', 'meta_cookie_compat', 'cache_forms' );
+	$cache_settings = array( 'enabled', 'global', 'pages', 'exclusions', 'tracking_pages', 'early', 'early_pages', 'cache_forms' );
+	if ( ! empty( $previous['early'] ) && empty( $current['early'] ) ) {
+		remove_reader();
+	}
 	foreach ( $cache_settings as $key ) {
 		if ( ( $previous[ $key ] ?? null ) !== ( $current[ $key ] ?? null ) ) {
 			clear_cache();
@@ -141,12 +150,17 @@ function prune_legacy_entries( $previous ) {
 }
 
 function deactivate_plugin() {
+	remove_reader();
 	clear_cache();
 	stop_precache();
 	stop_cache_cleanup();
 }
 
 function uninstall() {
+	remove_reader();
+	foreach ( array( 'hit', 'miss', 'early', 'bypass' ) as $counter ) {
+		delete_option( 'calico_page_cache_stat_' . $counter );
+	}
 	stop_precache();
 	stop_cache_cleanup();
 	delete_site_transient( Updater::CACHE );
@@ -157,6 +171,13 @@ function uninstall() {
 }
 
 function mark_response( $status ) {
+	global $calico_cache_outcome;
+	if ( ! isset( $calico_cache_outcome ) ) {
+		register_shutdown_function( static function () {
+			count_result( $GLOBALS['calico_cache_outcome'] );
+		} );
+	}
+	$calico_cache_outcome = $status;
 	if ( ! headers_sent() ) {
 		header( 'X-Calico-Page-Cache: ' . $status );
 	}
@@ -165,7 +186,7 @@ function mark_response( $status ) {
 function is_cacheable_post_type( $type ) {
 	$object = get_post_type_object( $type );
 	return $object && $object->public && is_post_type_viewable( $object )
-		&& ! in_array( $type, array( 'attachment', 'product' ), true );
+		&& ! in_array( $type, array( 'attachment', 'product', 'elementor_library' ), true );
 }
 
 function request_url() {
@@ -221,7 +242,27 @@ function content_bypass_reason( $config, $page_id ) {
 	return '';
 }
 
-function visitor_bypass_reason() {
+// Inspect both representations. PHP normalizes dots, spaces and array keys.
+function analytics_only_request() {
+	$raw = $_SERVER['HTTP_COOKIE'] ?? '';
+	if ( ! is_string( $raw ) || '' === $raw || strlen( $raw ) > 8192 || empty( $_COOKIE ) ) {
+		return false;
+	}
+	$seen = array();
+	foreach ( explode( ';', $raw ) as $pair ) {
+		if ( ! preg_match( '/\A[ \t]*(_ga(?:_[A-Za-z0-9]{1,32})?|_gid|_fbp|_fbc|_gcl_au)=([A-Za-z0-9._$%~-]{1,1024})\z/', $pair, $m ) ) {
+			return false;
+		}
+		$key = $m[1];
+		if ( isset( $seen[ $key ] ) || ( $_COOKIE[ $key ] ?? null ) !== rawurldecode( $m[2] ) ) {
+			return false;
+		}
+		$seen[ $key ] = true;
+	}
+	return count( $seen ) === count( $_COOKIE );
+}
+
+function visitor_bypass_reason( $analytics_hit = false ) {
 	if ( is_user_logged_in() ) {
 		return 'signed-in';
 	}
@@ -231,7 +272,7 @@ function visitor_bypass_reason() {
 	if ( 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
 		return 'method';
 	}
-	if ( ! empty( $_SERVER['HTTP_COOKIE'] ) || ! empty( $_COOKIE ) ) {
+	if ( ! $analytics_hit && ( ! empty( $_SERVER['HTTP_COOKIE'] ) || ! empty( $_COOKIE ) ) ) {
 		return 'cookies';
 	}
 	foreach ( array( 'HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION', 'PHP_AUTH_USER', 'PHP_AUTH_PW', 'PHP_AUTH_DIGEST', 'REMOTE_USER' ) as $field ) {
@@ -249,16 +290,17 @@ function visitor_bypass_reason() {
 }
 
 function meta_browser_cookie( $config ) {
-	if ( ! $config['meta_cookie_compat']
-		|| ! defined( FacebookPluginConfig::class . '::PLUGIN_VERSION' )
-		|| '5.2.2' !== FacebookPluginConfig::PLUGIN_VERSION ) {
+	if ( 'supported' !== meta_state() ) {
 		return '';
 	}
-	if ( FacebookSignalState::is_held() || FacebookServerSideEvent::get_instance()->get_num_tracked_events() ) {
+	if ( ! meta_response_safe() ) {
 		return false;
 	}
-
-	$value = FacebookParamBuilder::get_fbp();
+	try {
+		$value = FacebookParamBuilder::get_fbp();
+	} catch ( \Throwable $error ) {
+		return false;
+	}
 	return is_string( $value ) && preg_match( '/^fb\.\d+\.\d+\.\d+(?:\.[A-Za-z0-9_-]+)?$/D', $value ) ? $value : '';
 }
 
@@ -271,7 +313,7 @@ function response_signature( $meta_cookie, &$reason = null ) {
 		return null;
 	}
 
-	$headers = array( ($_SERVER['HTTP_HOST'] ?? '') . ($_SERVER['REQUEST_URI'] ?? ''), is_ssl() ? 'https' : 'http' );
+	$headers = array( ($_SERVER['HTTP_HOST'] ?? '') . ($_SERVER['REQUEST_URI'] ?? ''), is_ssl() ? 'https' : 'http', meta_state() );
 	$is_html = false;
 	$sets_meta_cookie = false;
 	foreach ( headers_list() as $header ) {
@@ -332,7 +374,8 @@ function fresh_entry( $key, $generation, $ttl, $url ) {
 function serve_page() {
 	$page_id = get_queried_object_id();
 	$config = settings();
-	$reason = content_bypass_reason( $config, $page_id ) ?: visitor_bypass_reason();
+	$analytics_hit = ! empty( $config['analytics_hits'] ) && analytics_only_request();
+	$reason = content_bypass_reason( $config, $page_id ) ?: visitor_bypass_reason( $analytics_hit );
 	if ( $reason ) {
 		mark_response( 'BYPASS; ' . $reason );
 		return;
@@ -356,8 +399,9 @@ function serve_page() {
 	$generation = get_option( GENERATION, '' );
 	$cache_forms = $config['cache_forms'];
 	$entry = fresh_entry( $key, $generation, $ttl, $url );
-	if ( $entry && $signature['hash'] === $entry['headers'] ) {
-		if ( $signature['meta_cookie'] ) {
+	$refresh_early = ! $analytics_hit && ! empty( $entry['early'] ) && $entry['early']['until'] <= time();
+	if ( $entry && ! $refresh_early && $signature['hash'] === $entry['headers'] ) {
+		if ( $signature['meta_cookie'] || $analytics_hit ) {
 			header( 'Cache-Control: private, no-store' );
 		}
 		mark_response( 'HIT' );
@@ -365,9 +409,14 @@ function serve_page() {
 		exit;
 	}
 
+	// Only a cookie-free request may generate a shared entry.
+	if ( $analytics_hit ) {
+		mark_response( 'BYPASS; analytics-miss' );
+		return;
+	}
 	mark_response( 'MISS' );
 	ob_start(
-		static function ( $html, $phase ) use ( $key, $generation, $signature, $ttl, $url, $cache_forms, $meta_cookie ) {
+		static function ( $html, $phase ) use ( $page_id, $key, $generation, $signature, $ttl, $url, $cache_forms, $meta_cookie ) {
 			if ( PHP_OUTPUT_HANDLER_START !== ( $phase & PHP_OUTPUT_HANDLER_START )
 				|| PHP_OUTPUT_HANDLER_FINAL !== ( $phase & PHP_OUTPUT_HANDLER_FINAL )
 				|| ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
@@ -385,11 +434,10 @@ function serve_page() {
 			}
 			if ( $signature['meta_cookie'] ) {
 				header( 'Cache-Control: private, no-store' );
-				if ( FacebookSignalState::is_held() || FacebookServerSideEvent::get_instance()->get_num_tracked_events()
-					|| false !== strpos( $html, $meta_cookie ) ) {
-					mark_response( 'BYPASS; tracking-response' );
-					return $html;
-				}
+			}
+			if ( 'supported' === meta_state() && ( ! meta_response_safe() || ( '' !== $meta_cookie && false !== strpos( $html, $meta_cookie ) ) ) ) {
+				mark_response( 'BYPASS; tracking-response' );
+				return $html;
 			}
 			if ( strlen( $html ) > MAX_BYTES || ! preg_match( '~</html>\s*$~i', $html ) ) {
 				mark_response( 'BYPASS; incomplete-or-large-html' );
@@ -406,6 +454,7 @@ function serve_page() {
 					'generation' => $generation,
 					'headers'    => $signature['hash'],
 					'html'       => $html,
+					'early'      => early_headers( $page_id, $html, time() + $ttl ),
 					'ttl'        => $ttl,
 					'url'        => $url,
 					'expires'    => time() + $ttl,
@@ -440,6 +489,11 @@ function sanitize_duration( $input, $optional = false ) {
 }
 
 function sanitize_settings( $input ) {
+	$timeout = filter_var( $input['timeout'] ?? 8, FILTER_VALIDATE_INT );
+	if ( false === $timeout || $timeout < 3 || $timeout > 10 ) {
+		add_settings_error( SETTINGS, 'calico_invalid_timeout', 'Enter a timeout from 3 to 10 seconds.' );
+		return settings();
+	}
 	$global = sanitize_duration( $input['global'] ?? array() );
 	if ( false === $global ) {
 		add_settings_error( SETTINGS, 'calico_invalid_global', 'Enter a positive whole number and a unit for the global cache duration.' );
@@ -452,7 +506,7 @@ function sanitize_settings( $input ) {
 	}
 
 	$page_lists = array();
-	foreach ( array( 'exclusions', 'tracking_pages' ) as $list ) {
+	foreach ( array( 'exclusions', 'tracking_pages', 'early_pages' ) as $list ) {
 		$selected = array();
 		foreach ( (array) ( $input[ $list ] ?? array() ) as $raw_id ) {
 			if ( '' === $raw_id ) {
@@ -489,7 +543,10 @@ function sanitize_settings( $input ) {
 		'pages'      => $pages,
 		'exclusions' => $page_lists['exclusions'],
 		'tracking_pages' => $page_lists['tracking_pages'],
-		'meta_cookie_compat' => ! empty( $input['meta_cookie_compat'] ),
+		'early'      => ! empty( $input['early'] ) && ! empty( $page_lists['early_pages'] ) && install_reader(),
+		'early_pages' => $page_lists['early_pages'],
+		'analytics_hits' => ! empty( $input['analytics_hits'] ),
+		'timeout' => $timeout,
 		'cache_forms' => ! empty( $input['cache_forms'] ),
 		'precache'   => $precache,
 		'warm_on_edit' => ! empty( $input['warm_on_edit'] ),
@@ -539,6 +596,55 @@ function redirect_legacy_settings() {
 	}
 }
 
+add_action( 'admin_post_calico_clear_current', __NAMESPACE__ . '\\clear_current' );
+add_action( 'calico_cache_warm_current', __NAMESPACE__ . '\\warm_current' );
+add_action( 'deactivate_' . plugin_basename( __FILE__ ), static function () {
+	wp_unschedule_hook( 'calico_cache_warm_current' );
+} );
+
+function current_target( $id ) {
+	$config = settings();
+	if ( false === sanitize_content_id( $id ) || ! precache_available( $config ) || page_exclusion_reason( $config, $id )
+		|| ( $id && '' !== get_post_field( 'post_password', $id, 'raw' ) ) ) {
+		return '';
+	}
+	$url = $id ? get_permalink( $id ) : home_url( '/' );
+	return $url && can_precache_url( $url ) ? $url : '';
+}
+
+function warm_current( $id ) {
+	$url = current_target( $id );
+	if ( $url ) {
+		precache_visit( $url, false );
+		precache_visit( $url, true );
+	}
+}
+
+function purge_and_queue( $id ) {
+	if ( ! current_target( $id ) || ! purge_one( $id ) ) {
+		return false;
+	}
+	$args = array( $id );
+	return wp_next_scheduled( 'calico_cache_warm_current', $args )
+		|| wp_schedule_single_event( time(), 'calico_cache_warm_current', $args );
+}
+
+function clear_current() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Administrator access required.', '', array( 'response' => 403 ) );
+	}
+	$id = sanitize_content_id( $_GET['page_id'] ?? '' );
+	if ( false === $id ) {
+		wp_die( 'Invalid page.', '', array( 'response' => 400 ) );
+	}
+	check_admin_referer( 'calico_clear_current_' . $id );
+	if ( ! purge_and_queue( $id ) ) {
+		wp_die( 'Could not complete the page clear and pre-cache request. Check page eligibility and WordPress Cron.' );
+	}
+	wp_safe_redirect( current_target( $id ) ?: settings_url() );
+	exit;
+}
+
 function clear_from_admin() {
 	if ( ! current_user_can( 'manage_options' ) ) {
 		wp_die( esc_html__( 'You do not have permission to clear this cache.', 'calico-page-cache' ), '', array( 'response' => 403 ) );
@@ -558,13 +664,19 @@ function add_toolbar_item( $toolbar ) {
 		return;
 	}
 
-	$label = 'Clear Calico Cache';
+	$label = 'Calico Cache';
+	$href = false;
 	$status = '';
 	$light = '';
 	if ( ! is_admin() ) {
 		$config = settings();
 		$page_id = get_queried_object_id();
-		$cached = ! content_bypass_reason( $config, $page_id ) && fresh_entry(
+		$eligible = ! content_bypass_reason( $config, $page_id ) && current_target( $page_id );
+		if ( $eligible ) {
+			$label = 'Clear Current Page';
+			$href = wp_nonce_url( admin_url( 'admin-post.php?action=calico_clear_current&page_id=' . $page_id ), 'calico_clear_current_' . $page_id );
+		}
+		$cached = $eligible && fresh_entry(
 			cache_key( $page_id, current_device() ),
 			get_option( GENERATION, '' ),
 			page_ttl( $config, $page_id ),
@@ -584,8 +696,14 @@ function add_toolbar_item( $toolbar ) {
 	$toolbar->add_node( array(
 		'id'    => 'calico-page-cache-clear',
 		'title' => $title,
-		'href'  => wp_nonce_url( admin_url( 'admin-post.php?action=calico_page_cache_clear&calico_toolbar=1' ), 'calico_page_cache_clear' ),
+		'href'  => $href,
 		'meta'  => array( 'title' => $description ),
+	) );
+	$toolbar->add_node( array(
+		'id'     => 'calico-page-cache-clear-all',
+		'parent' => 'calico-page-cache-clear',
+		'title'  => 'Clear All Pages',
+		'href'   => wp_nonce_url( admin_url( 'admin-post.php?action=calico_page_cache_clear&calico_toolbar=1' ), 'calico_page_cache_clear' ),
 	) );
 }
 
@@ -726,12 +844,14 @@ function render_settings() {
 			<div class="notice notice-warning"><p>A WordPress page-cache drop-in is active. Calico is bypassing requests.</p></div>
 		<?php endif; ?>
 		<?php precache_admin_notice(); ?>
+		<?php render_metrics(); ?>
 		<?php if ( 'report' === $view ) : ?>
 			<?php render_precache_report( $config ); ?>
 		</div>
 			<?php return; ?>
 		<?php endif; ?>
 		<?php $choices = content_choices(); ?>
+		<?php render_tools( $choices ); ?>
 		<div class="calico-cache-actions"><?php render_precache_controls( $config ); ?></div>
 		<?php render_cache_stats(); ?>
 		<form action="options.php" method="post">
@@ -785,11 +905,13 @@ function render_settings() {
 				</table>
 				<template><?php exclusion_row( $choices, '', 'tracking_pages' ); ?></template>
 				<p><button type="button" class="button" data-add-page>Add tracking-sensitive page</button></p>
-				<p>Calico skips visits with cookies or URL parameters, including ad-click IDs. It also skips responses that set cookies unless the Meta option below applies.</p>
-				<h3>Meta Pixel compatibility</h3>
-				<p><?php settings_toggle( 'meta_cookie_compat', $config['meta_cookie_compat'], 'Allow Meta Pixel to set its browser cookie on cached pages', 'calico-meta-help' ); ?></p>
-				<p class="description" id="calico-meta-help">For the official Meta Pixel plugin 5.2.2. Meta can still set a fresh <code>_fbp</code> cookie. Keep conversion pages that need WordPress rendering in the list above, and verify a test conversion before enabling this on a live site.</p>
+				<p>Calico skips URL parameters, including ad-click IDs. Responses that set cookies are skipped except for supported Meta browser cookies.</p>
+				<?php render_suggestions( $choices, $config ); ?>
+				<p><?php settings_toggle( 'analytics_hits', ! empty( $config['analytics_hits'] ), 'Reuse public pages for analytics-only visits', 'calico-analytics-help' ); ?></p>
+				<p id="calico-analytics-help">On for new installs. Only _ga, _ga_*, _gid, _fbp, _fbc and _gcl_au may reuse an existing public copy. Turn this off if content or consent depends on those identifiers.</p>
+				<?php render_meta_status(); ?>
 			</section>
+			<?php render_early_settings( $choices, $config ); ?>
 			<section class="card calico-cache-card" data-calico-page-list>
 				<h2>Per-page duration overrides</h2>
 				<p id="calico-cache-pages-help">Choose a page and enter a duration to override the global setting. Exclusions and tracking protection take priority.</p>
@@ -814,7 +936,7 @@ function render_settings() {
 		</form>
 		<details class="calico-cache-help"><summary>How to check the cache</summary>
 		<p>Open a public permalink in a private window and reload it. In your browser’s Network tab, the document’s <code>X-Calico-Page-Cache</code> header should go from <code>MISS</code> to <code>HIT</code> before the duration expires. <code>BYPASS</code> includes a reason.</p>
-		<p>While signed in, the toolbar shows a green light when a public copy of the URL is cached for this device and a red light when it isn’t. Reload to refresh the light. <strong>Clear Calico Cache</strong> makes saved pages unusable immediately and queues removal of old Calico copies from the database.</p>
+		<p>While signed in, the toolbar shows a green light when a public copy of the URL is cached for this device and a red light when it isn’t. Reload to refresh the light. <strong>Clear Current Page</strong> clears and queues both device copies. Choose <strong>Clear All Pages</strong> from the dropdown to invalidate the entire cache.</p>
 		</details>
 	</div>
 	<script>

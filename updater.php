@@ -78,7 +78,14 @@ final class Updater {
 		}
 		$release = self::release();
 		if ( ! $release || ! version_compare( $release['version'], $data['Version'] ?? '0', '>' ) ) {
-			return false;
+			// Keep the native auto-update control available between releases.
+			return array(
+				'id'      => self::REPO,
+				'slug'    => self::SLUG,
+				'version' => $data['Version'] ?? '0',
+				'url'     => self::REPO,
+				'package' => '',
+			);
 		}
 		return array(
 			'id' => self::REPO,

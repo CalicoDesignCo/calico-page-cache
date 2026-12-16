@@ -12,6 +12,8 @@ const PRECACHE_EDIT = 'calico_page_cache_precache_edit';
 const PRECACHE_JOB = 'calico_page_cache_precache_job';
 const PRECACHE_REPORT = 'calico_page_cache_precache_report';
 const PRECACHE_BATCH_SIZE = 3;
+const WATCH = 'calico_page_cache_watch';
+const LEASE = 'calico_page_cache_batch_lock';
 const EDIT_WARM_DELAY = 20;
 const DEFAULT_PRECACHE = array(
 	'mode'      => 'off',
@@ -22,6 +24,9 @@ const DEFAULT_PRECACHE = array(
 );
 const WEEKDAYS = array( 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday' );
 const PRECACHE_REASONS = array(
+	'analytics-miss' => 'Analytics cookies can only reuse an existing public copy.',
+	'query-url' => 'The permalink contains a query string. Parameters are hidden.',
+	'changed-url' => 'The permalink or eligibility changed before retry.',
 	'authorization'                 => 'The request included authorization.',
 	'cache-opt-out-or-session'       => 'WordPress opted out of page caching or started a PHP session.',
 	'conditional-or-range'          => 'The request asked for a partial or conditional response.',
@@ -57,6 +62,8 @@ const PRECACHE_REASONS = array(
 
 add_action( PRECACHE_EVENT, __NAMESPACE__ . '\\run_scheduled_precache' );
 add_action( PRECACHE_BATCH, __NAMESPACE__ . '\\run_precache_batch' );
+add_action( WATCH, __NAMESPACE__ . '\\recover_batch' );
+add_action( 'admin_init', __NAMESPACE__ . '\\recover_batch' );
 add_action( PRECACHE_EDIT, __NAMESPACE__ . '\\warm_edited_page' );
 add_action( 'wp_after_insert_post', __NAMESPACE__ . '\\queue_edited_page', 20 );
 add_action( 'elementor/editor/after_save', __NAMESPACE__ . '\\queue_edited_page', 20 );
@@ -152,6 +159,8 @@ function refresh_calendar_schedule() {
 }
 
 function stop_precache() {
+	wp_clear_scheduled_hook( WATCH );
+	delete_option( LEASE );
 	wp_clear_scheduled_hook( PRECACHE_EVENT );
 	wp_clear_scheduled_hook( PRECACHE_BATCH );
 	wp_unschedule_hook( PRECACHE_EDIT );
@@ -198,6 +207,9 @@ function enqueue_precache( $delay = 0 ) {
 	if ( ! precache_available( settings() ) ) {
 		return false;
 	}
+	if ( ! wp_next_scheduled( WATCH ) ) {
+		wp_schedule_single_event( time() + 150, WATCH );
+	}
 	if ( wp_next_scheduled( PRECACHE_BATCH ) ) {
 		return true;
 	}
@@ -216,19 +228,30 @@ function queue_precache_from_admin() {
 		wp_die( 'You do not have permission to pre-cache this site.', '', array( 'response' => 403 ) );
 	}
 	check_admin_referer( PRECACHE_EVENT );
-	$status = enqueue_precache() ? 'queued' : 'unavailable';
+	$job = get_option( PRECACHE_JOB );
+	if ( ! empty( $job['paused'] ) ) {
+		unset( $job['paused'], $job['recoveries'] );
+		update_option( PRECACHE_JOB, $job, false );
+	}
+	$status = get_option( LEASE ) > time() || enqueue_precache() ? 'queued' : 'unavailable';
 	wp_safe_redirect( add_query_arg( 'calico_precache', $status, settings_url( 'report' ) ) );
 	exit;
 }
 
-function precache_post_ids( $cursor ) {
+function precache_post_ids( $cursor, $count = false ) {
 	global $wpdb;
 
 	$types = array_filter( get_post_types( array( 'public' => true ) ), __NAMESPACE__ . '\\is_cacheable_post_type' );
 	if ( ! $types ) {
-		return array();
+		return $count ? 0 : array();
 	}
 	$placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
+	if ( $count ) {
+		return (int) $wpdb->get_var( $wpdb->prepare(
+			"SELECT COUNT(*) FROM {$wpdb->posts} WHERE ID <> %d AND post_type IN ($placeholders) AND post_status='publish' AND post_password=''",
+			array_merge( array( $cursor ), array_values( $types ) )
+		) );
+	}
 	$sql = "SELECT ID FROM {$wpdb->posts}
 		WHERE ID > %d AND post_type IN ($placeholders) AND post_status = 'publish' AND post_password = ''
 		ORDER BY ID ASC LIMIT %d";
@@ -252,7 +275,7 @@ function can_precache_url( $url ) {
 
 function precache_visit( $url, $mobile ) {
 	$response = wp_safe_remote_get( $url, array(
-		'timeout'             => 3,
+		'timeout'             => max( 3, min( 10, (int) ( settings()['timeout'] ?? 8 ) ) ),
 		'redirection'         => 0,
 		'limit_response_size' => MAX_BYTES + 4096,
 		'user-agent'          => $mobile ? 'Calico Page Cache Pre-cache Mobile' : 'Calico Page Cache Pre-cache',
@@ -271,13 +294,16 @@ function precache_visit( $url, $mobile ) {
 		return array( 'result' => 'errors', 'reason' => $reason );
 	}
 	$code = (int) wp_remote_retrieve_response_code( $response );
+	if ( in_array( $code, array( 301, 302, 303, 307, 308 ), true ) ) {
+		return array( 'result' => 'skips', 'reason' => 'redirect', 'http' => $code );
+	}
 	if ( 200 !== $code ) {
 		return array( 'result' => 'errors', 'reason' => 'http-status', 'http' => $code );
 	}
 
 	$status = wp_remote_retrieve_header( $response, 'x-calico-page-cache' );
 	if ( 'MISS' === $status || 'HIT' === $status ) {
-		return array( 'result' => 'MISS' === $status ? 'warmed' : 'hits' );
+		return array( 'result' => 'MISS' === $status ? 'warmed' : 'hits', 'early' => 'early' === wp_remote_retrieve_header( $response, 'x-calico-delivery' ) );
 	}
 	if ( is_string( $status ) && 0 === strpos( $status, 'BYPASS;' ) ) {
 		$reason = trim( substr( $status, strlen( 'BYPASS;' ) ) );
@@ -292,7 +318,7 @@ function precache_visit( $url, $mobile ) {
 function precache_url( $url, $page_id, $config, &$job ) {
 	$reason = page_exclusion_reason( $config, $page_id );
 	if ( ! $reason && ! can_precache_url( $url ) ) {
-		$reason = 'unusable-permalink';
+		$reason = false !== strpos( (string) $url, '?' ) ? 'query-url' : 'unusable-permalink';
 	}
 	$issues = array();
 	foreach ( array( 'desktop' => false, 'mobile' => true ) as $device => $mobile ) {
@@ -303,6 +329,12 @@ function precache_url( $url, $page_id, $config, &$job ) {
 		}
 	}
 	if ( $issues ) {
+		foreach ( $issues as $issue ) {
+			if ( 'request-timeout' === $issue['reason'] ) {
+				$job['retry'][] = count( $job['issues'] );
+				break;
+			}
+		}
 		// Keep the public permalink without credentials, query parameters or fragments.
 		$parts = wp_parse_url( $url );
 		$public_url = '';
@@ -314,34 +346,135 @@ function precache_url( $url, $page_id, $config, &$job ) {
 	}
 }
 
+// One URL per retry job, only the devices that timed out. Never follow redirects.
+function retry_precache_row( &$job, $config, $home_id ) {
+	$index = array_shift( $job['retry'] );
+	$row = &$job['issues'][ $index ];
+	$id = (int) $row['id'];
+	$url = $id === $home_id ? home_url( '/' ) : ( $id ? get_permalink( $id ) : '' );
+	$reason = page_exclusion_reason( $config, $id );
+	if ( ! $reason && ( ! $url || $url !== $row['url'] || ! can_precache_url( $url )
+		|| ( $id && ( 'publish' !== get_post_status( $id ) || '' !== get_post_field( 'post_password', $id, 'raw' ) ) ) ) ) {
+		$reason = 'changed-url';
+	}
+	foreach ( $row['devices'] as $device => $issue ) {
+		if ( 'request-timeout' !== $issue['reason'] ) {
+			continue;
+		}
+		$result = $reason ? array( 'result' => 'skips', 'reason' => $reason ) : precache_visit( $url, 'mobile' === $device );
+		--$job['errors'];
+		++$job[ $result['result'] ];
+		if ( ! $reason ) {
+			$job['retried'] = ( $job['retried'] ?? 0 ) + 1;
+		}
+		if ( isset( $result['reason'] ) ) {
+			$row['devices'][ $device ] = $result + array( 'retried' => ! $reason );
+		} else {
+			unset( $row['devices'][ $device ] );
+			$job['recovered'] = ( $job['recovered'] ?? 0 ) + 1;
+		}
+	}
+	if ( ! $row['devices'] ) {
+		unset( $job['issues'][ $index ] );
+	}
+}
+
+function recover_batch() {
+	$job = get_option( PRECACHE_JOB );
+	if ( ! $job || ! empty( $job['paused'] ) || ! precache_available( settings() ) ) {
+		return;
+	}
+	if ( ! wp_next_scheduled( PRECACHE_BATCH ) && get_option( LEASE ) <= time()
+		&& time() - ( $job['heartbeat'] ?? 0 ) >= 120 ) {
+		$job['recoveries'] = ( $job['recoveries'] ?? 0 ) + 1;
+		if ( $job['recoveries'] > 3 ) {
+			$job['paused'] = true;
+		}
+		$job['heartbeat'] = time();
+		update_option( PRECACHE_JOB, $job, false );
+		if ( empty( $job['paused'] ) ) {
+			enqueue_precache( 1 );
+		}
+	}
+	if ( empty( $job['paused'] ) && ! wp_next_scheduled( WATCH ) ) {
+		wp_schedule_single_event( time() + 150, WATCH );
+	}
+}
+
 function run_precache_batch() {
+	$lock = get_option( LEASE );
+	if ( $lock && $lock <= time() ) {
+		delete_option( LEASE );
+	}
+	$until = time() + 90;
+	if ( ! add_option( LEASE, $until, '', false ) ) {
+		return;
+	}
+	try {
+		process_batch();
+	} finally {
+		if ( (int) get_option( LEASE ) === $until ) {
+			delete_option( LEASE );
+		}
+	}
+}
+
+function process_batch() {
 	$config = settings();
 	if ( ! precache_available( $config ) ) {
 		stop_precache();
 		return;
 	}
 
+	$started = microtime( true );
 	$job = get_option( PRECACHE_JOB );
+	if ( ! empty( $job['paused'] ) ) {
+		return;
+	}
 	$home_id = 'page' === get_option( 'show_on_front' ) ? (int) get_option( 'page_on_front' ) : 0;
 	if ( ! isset( $job['issues'] ) ) {
-		$job = array( 'cursor' => 0, 'warmed' => 0, 'hits' => 0, 'skips' => 0, 'errors' => 0, 'issues' => array() );
+		$job = array( 'cursor' => 0, 'warmed' => 0, 'hits' => 0, 'skips' => 0, 'errors' => 0, 'issues' => array(),
+			'started' => time(), 'total' => 1 + precache_post_ids( $home_id, true ), 'home_pending' => true );
+	}
+	$job['heartbeat'] = time();
+	update_option( PRECACHE_JOB, $job, false );
+	if ( ! wp_next_scheduled( WATCH ) ) {
+		wp_schedule_single_event( time() + 150, WATCH );
+	}
+	if ( ! empty( $job['home_pending'] ) ) {
 		precache_url( home_url( '/' ), $home_id, $config, $job );
+		unset( $job['home_pending'] );
 	}
 
-	$ids = precache_post_ids( $job['cursor'] );
-	foreach ( array_slice( $ids, 0, PRECACHE_BATCH_SIZE ) as $id ) {
-		$job['cursor'] = $id;
-		if ( $id !== $home_id ) {
-			precache_url( get_permalink( $id ), $id, $config, $job );
+	if ( ! empty( $job['retry_phase'] ) ) {
+		retry_precache_row( $job, $config, $home_id );
+	} else {
+		$ids = precache_post_ids( $job['cursor'] );
+		foreach ( array_slice( $ids, 0, PRECACHE_BATCH_SIZE ) as $id ) {
+			// Leave time for both device requests under a typical 30 second limit.
+			if ( microtime( true ) - $started >= 5 ) {
+				break;
+			}
+			$job['cursor'] = $id;
+			if ( $id !== $home_id ) {
+				precache_url( get_permalink( $id ), $id, $config, $job );
+			}
+		}
+		if ( $ids && (int) end( $ids ) > (int) $job['cursor'] ) {
+			update_option( PRECACHE_JOB, $job, false );
+			enqueue_precache( 1 );
+			return;
 		}
 	}
-	if ( count( $ids ) > PRECACHE_BATCH_SIZE ) {
+	if ( ! empty( $job['retry'] ) ) {
+		$job['retry_phase'] = true;
 		update_option( PRECACHE_JOB, $job, false );
-		enqueue_precache( 1 );
+		enqueue_precache( 30 );
 		return;
 	}
 
 	$job['finished'] = time();
+	wp_clear_scheduled_hook( WATCH );
 	update_option( PRECACHE_REPORT, $job, false );
 	delete_option( PRECACHE_JOB );
 }
@@ -368,6 +501,8 @@ function render_precache_settings( $config ) {
 	);
 	?>
 	<h2>Pre-cache the site</h2>
+	<p><label>Timeout per device in seconds <input type="number" min="3" max="10" step="1" required name="<?php echo esc_attr( SETTINGS ); ?>[timeout]" value="<?php echo (int) ( $config['timeout'] ?? 8 ); ?>"></label></p>
+	<p>Whole-site runs retry timed-out devices once in a later batch. Redirects are skipped.</p>
 	<p>Pre-caching visits eligible pages in the background for desktop and mobile and follows your exclusion list. It fills missing or expired entries and keeps fresh copies in place.</p>
 	<p>
 		<?php settings_toggle( 'warm_on_edit', $config['warm_on_edit'], 'Warm the edited page after saving', 'calico-warm-help' ); ?>
@@ -423,7 +558,10 @@ function render_precache_controls( $config ) {
 		<button type="submit" class="button" <?php disabled( ! precache_available( $config ) ); ?>>Pre-cache Now</button>
 	</form>
 	<?php if ( $running ) : ?>
-		<p>Pre-caching is queued or in progress.</p>
+		<div id="calico-progress" data-nonce="<?php echo esc_attr( wp_create_nonce( 'calico_cache_progress' ) ); ?>">
+			<progress aria-label="Pre-cache completion" max="100"></progress>
+			<p role="status"><?php echo esc_html( progress_summary()['label'] ); ?></p>
+		</div>
 	<?php endif; ?>
 	<?php if ( $next ) : ?>
 		<p>Next scheduled pre-cache <?php echo esc_html( wp_date( $date_format, $next ) ); ?></p>
@@ -466,6 +604,9 @@ function render_precache_report( $config ) {
 	?>
 	<section class="card calico-cache-card" aria-labelledby="calico-cache-issues-title">
 		<h2 id="calico-cache-issues-title">Skipped and unsuccessful URLs</h2>
+		<?php if ( ! empty( $report['retried'] ) ) : ?>
+			<p>Device requests retried: <?php echo (int) $report['retried']; ?>. Recovered: <?php echo (int) ( $report['recovered'] ?? 0 ); ?>.</p>
+		<?php endif; ?>
 		<p>Each completed manual or scheduled run replaces this report. Desktop and mobile copies are checked separately. Pages warmed after an edit are outside this report.</p>
 		<?php if ( ! isset( $report['issues'] ) ) : ?>
 			<p>Run <strong>Pre-cache Now</strong> to collect URL details.</p>
@@ -479,6 +620,7 @@ function render_precache_report( $config ) {
 						<?php foreach ( $report['issues'] as $row ) : ?>
 							<tr>
 								<th scope="row">
+									<strong><?php echo esc_html( $row['id'] ? ( get_post_type( $row['id'] ) ?: 'Post' ) . ' #' . (int) $row['id'] : 'Home' ); ?></strong><br>
 									<?php if ( $row['url'] ) : ?>
 										<a href="<?php echo esc_url( $row['url'] ); ?>"><?php echo esc_html( $row['url'] ); ?></a>
 									<?php else : ?>
@@ -494,12 +636,14 @@ function render_precache_report( $config ) {
 											$issue = $row['devices'][ $device ];
 											$reason = $issue['reason'];
 											$description = PRECACHE_REASONS[ $reason ] ?? '';
-											if ( 'http-status' === $reason ) {
+											if ( 'redirect' === $reason ) {
+												$description = sprintf( 'HTTP %d redirect. Check the destination separately.', $issue['http'] );
+											} elseif ( 'http-status' === $reason ) {
 												$description = sprintf( 'The server returned HTTP %d instead of HTTP 200.', $issue['http'] );
 											}
 											?>
 											<strong><?php echo 'skips' === $issue['result'] ? 'Skipped' : 'Unsuccessful'; ?></strong><br>
-											<?php echo esc_html( $description ); ?>
+											<?php echo esc_html( $description . ( ! empty( $issue['retried'] ) ? ' Retried once.' : '' ) ); ?>
 										<?php endif; ?>
 									</td>
 								<?php endforeach; ?>
